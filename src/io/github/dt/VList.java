@@ -5,67 +5,91 @@ import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
-/// An immutable linked-list type.
+/// O(1) to prepend or take the tail and O(n) to count the nodes.
 ///
-/// Most core list operations are present. Call [#of(Object...)] to construct a nonempty list and
-/// [#empty()] to obtain a ref. to the empty list.
+/// A persistent singly linked list of non-null elements. Use [#of(Object...)]
+/// for a literal, [#empty()] for an empty list, and [#range(int, int)] for integers.
 public sealed interface VList<A> extends Iterable<A> {
-  final class Empty<A> implements VList<A> {
-
+  /// The empty list.
+  record Empty<A>() implements VList<A> {
     private static final VList<?> Instance = new Empty<>();
 
-    private Empty() {}
-
+    /// O(1) - returns `[]`.
     @Override
     public String toString() {
       return "[]";
     }
   }
 
+  /// A nonempty list with first element `head` and tail `rest`.
   record Cons<A>(A head, VList<A> rest) implements VList<A> {
+    public Cons {
+      Objects.requireNonNull(head);
+      Objects.requireNonNull(rest);
+    }
 
+    /// O(n + output size) - lists the elements in square brackets.
     @Override
     public String toString() {
       return mkString("[", ", ", "]");
     }
 
+    /// O(min(n, m)) - checks that both lists have the same elements in the same order.
     @Override
     public boolean equals(Object o) {
-      return switch (o) {
-        case VList<?> other -> {
-          var it1 = this.iterator();
-          var it2 = other.iterator();
-          while (it1.hasNext() && it2.hasNext()) {
-            var a = it1.next();
-            var b = it2.next();
-            if (!Objects.equals(a, b)) {
-              yield false;
-            }
-          }
-          yield !it1.hasNext() && !it2.hasNext();
+      if (!(o instanceof VList<?> right)) {
+        return false;
+      }
+      VList<?> left = this;
+      // Equal lists often share an entire tail. Stop when we reach it.
+      while (left != right) {
+        if (!(left instanceof Cons(var x, var xs) && right instanceof Cons(var y, var ys))) {
+          return left.isEmpty() && right.isEmpty();
         }
-        default -> false;
-      };
+        if (!x.equals(y)) {
+          return false;
+        }
+        left = xs;
+        right = ys;
+      }
+      return true;
     }
 
+    /// O(n) - combines the hash codes of the elements in order.
     @Override
     public int hashCode() {
       var h = 1;
       for (var e : this) {
-        h = 31 * h + (e == null ? 0 : e.hashCode());
+        h = 31 * h + e.hashCode();
       }
       return h;
     }
   }
 
+  /// O(1) - returns the empty list.
   @SuppressWarnings("unchecked")
   static <T> VList<T> empty() {
     return (VList<T>) Empty.Instance;
   }
 
-  /// O(1) - prepends an `item` onto the front of `this`.
+  /// O(1) - prepends `item` to `rest`.
   static <T> VList<T> cons(T item, VList<T> rest) {
     return new Cons<>(item, rest);
+  }
+
+  /// O(1) - returns a list with `item` followed by this list.
+  default VList<A> prepend(A item) {
+    return cons(item, this);
+  }
+
+  /// O(n) - returns the integers from `start` (inclusive) to `end` (exclusive).
+  /// The list is empty when `start >= end`.
+  static VList<Integer> range(int start, int end) {
+    var result = VList.<Integer>empty();
+    for (int i = end; i > start; i--) {
+      result = result.prepend(i - 1);
+    }
+    return result;
   }
 
   /// O(1) - returns true if this list is empty, false otherwise.
@@ -77,105 +101,148 @@ public sealed interface VList<A> extends Iterable<A> {
   ///
   /// @throws IllegalArgumentException if called on an empty list.
   default A head() {
-    return switch (this) {
-      case Cons(var head, _) -> head;
-      default -> throw new IllegalArgumentException("called head on empty list");
-    };
+    // Cons supplies its own head() record accessor.
+    throw new IllegalArgumentException("called head on empty list");
   }
 
   /// O(n) - returns the last element in this list.
   ///
-  /// @throws IllegalArgumentException if called on an empty list
+  /// @throws IllegalArgumentException if called on an empty list.
   default A last() {
-    var maybeLast = Maybe.<A>none();
-    for (var x : this) {
-      maybeLast = Maybe.of(x);
+    if (isEmpty()) {
+      throw new IllegalArgumentException("called last on empty list");
     }
-    return switch (maybeLast) {
-      case Maybe.Some(var x) -> x;
-      default -> throw new IllegalArgumentException("called last on empty list");
+    var last = head();
+    var rest = tail();
+    while (rest instanceof Cons<A> node) {
+      last = node.head();
+      rest = node.rest();
+    }
+    return last;
+  }
+
+  /// O(n) - returns the last element, or None on an empty list.
+  default Maybe<A> lastMaybe() {
+    return switch (this) {
+      case Empty() -> Maybe.none();
+      case Cons(_, _) -> Maybe.of(last());
     };
   }
 
-  /// O(n) - drops the last `n` elements from this list.
-  default VList<A> dropRight(int n) {
+  /// O(min(index + 1, length)) - returns None for a negative or out-of-bounds index.
+  /// The first element is at index zero.
+  default Maybe<A> getMaybe(int index) {
+    if (index < 0) {
+      return Maybe.none();
+    }
+    return drop(index).headMaybe();
+  }
 
-    var result = new ArrayList<A>();
-    var length = this.length();
+  /// O(list length) - drops the last `n` elements. Nonpositive counts leave the list unchanged.
+  default VList<A> dropRight(int n) {
     if (n <= 0) {
       return this;
     }
-    if (n >= length) {
-      return VList.empty();
-    }
-
-    var count = 0;
-    for (var x : this) {
-      if (count == length - n) {
-        break;
-      }
-      result.add(x);
-      count++;
-    }
-    return VList.from(result);
+    return take(length() - n);
   }
 
-  /// O(min(n, length)) - returns the first `n` elements of this list.
-  default VList<A> take(int n) {
-    if (n <= 0 || isEmpty()) {
-      return VList.empty();
+  /// O(min(n, length)) - drops up to `n` elements and shares the remaining suffix.
+  default VList<A> drop(int n) {
+    var xs = this;
+    while (n > 0 && xs instanceof Cons<A> node) {
+      xs = node.rest();
+      n--;
     }
+    return xs;
+  }
 
-    var result = new ArrayList<A>();
-    var count = 0;
-    for (var x : this) {
-      if (count == n) {
-        break;
-      }
-      result.add(x);
-      count++;
+  /// O(min(n, length)) - returns up to the first `n` elements.
+  default VList<A> take(int n) {
+    if (n <= 0) {
+      return empty();
     }
-    return VList.from(result);
+    return prefixBefore(drop(n));
+  }
+
+  /// O(k) - skips the longest matching prefix, stopping at the first non-match.
+  default VList<A> dropWhile(Predicate<? super A> p) {
+    var xs = this;
+    while (xs instanceof Cons<A> node && p.test(node.head())) {
+      xs = node.rest();
+    }
+    return xs;
+  }
+
+  /// O(k) - keeps the longest matching prefix, stopping at the first non-match.
+  default VList<A> takeWhile(Predicate<? super A> p) {
+    return prefixBefore(dropWhile(p));
+  }
+
+  // The suffix is a node of this list, so identity marks the split point.
+  private VList<A> prefixBefore(VList<A> suffix) {
+    if (suffix.isEmpty()) {
+      return this;
+    }
+    var prefix = new ArrayList<A>();
+    for (var xs = this; xs != suffix; xs = xs.tail()) {
+      prefix.add(xs.head());
+    }
+    return from(prefix);
   }
 
   /// O(1) - returns this list without the head item.
+  ///
+  /// @throws IllegalArgumentException if called on an empty list.
   default VList<A> tail() {
     return switch (this) {
       case Cons(_, var xs) -> xs;
-      default -> throw new IllegalArgumentException("called tail on empty list");
+      case Empty() -> throw new IllegalArgumentException("called tail on empty list");
     };
   }
 
-  /// O(n) - returns the number of items in {@code this} list.
+  /// O(n) - counts the nodes in this list.
   default int length() {
     var size = 0;
-    for (var x : this) {
+    var xs = this;
+    while (xs instanceof Cons<A> node) {
       size++;
+      xs = node.rest();
     }
     return size;
   }
 
+  /// O(n) - same as [#length()].
+  default int size() {
+    return length();
+  }
+
+  /// O(1) - returns a list containing only `x1`.
   static <T> VList<T> of(T x1) {
     return VList.cons(x1, VList.empty());
   }
 
+  /// O(1) - returns a list of the given elements in order.
   static <T> VList<T> of(T x1, T x2) {
     return VList.cons(x1, VList.cons(x2, VList.empty()));
   }
 
+  /// O(1) - returns a list of the given elements in order.
   static <T> VList<T> of(T x1, T x2, T x3) {
     return VList.cons(x1, VList.cons(x2, VList.cons(x3, VList.empty())));
   }
 
+  /// O(1) - returns a list of the given elements in order.
   static <T> VList<T> of(T x1, T x2, T x3, T x4) {
     return VList.cons(x1, VList.cons(x2, VList.cons(x3, VList.cons(x4, VList.empty()))));
   }
 
+  /// O(1) - returns a list of the given elements in order.
   static <T> VList<T> of(T x1, T x2, T x3, T x4, T x5) {
     return VList.cons(
         x1, VList.cons(x2, VList.cons(x3, VList.cons(x4, VList.cons(x5, VList.empty())))));
   }
 
+  /// O(1) - returns a list of the given elements in order.
   static <T> VList<T> of(T x1, T x2, T x3, T x4, T x5, T x6) {
     return VList.cons(
         x1,
@@ -183,97 +250,111 @@ public sealed interface VList<A> extends Iterable<A> {
             x2, VList.cons(x3, VList.cons(x4, VList.cons(x5, VList.cons(x6, VList.empty()))))));
   }
 
+  /// O(n) - returns a list of the given elements in order.
   @SafeVarargs
+  @SuppressWarnings("varargs") // from reads the array without retaining it
   static <T> VList<T> of(T... ts) {
-    var res = VList.<T>empty();
-    for (int i = ts.length - 1; i >= 0; i--) {
-      res = new VList.Cons<>(ts[i], res);
-    }
-    return res;
+    return from(ts);
   }
 
+  /// O(n) - collects the remaining elements of `items` in order.
   static <T> VList<T> from(Iterator<T> items) {
     var buffer = new ArrayList<T>();
     items.forEachRemaining(buffer::add);
-
-    var lst = VList.<T>empty();
-    for (int i = buffer.size() - 1; i >= 0; i--) {
-      lst = new Cons<>(buffer.get(i), lst);
-    }
-    return lst;
+    return fromBuffer(buffer, empty());
   }
 
+  /// O(n) - copies the elements of `items` in order.
   @SafeVarargs
   static <T> VList<T> from(T... items) {
     var result = VList.<T>empty();
     for (int i = items.length - 1; i >= 0; i--) {
-      result = VList.cons(items[i], result);
+      result = result.prepend(items[i]);
     }
     return result;
   }
 
+  /// O(n) - collects the elements in iteration order.
+  /// Returns a [VList] unchanged in O(1).
   static <T> VList<T> from(Iterable<T> items) {
-    var buffer = new ArrayList<T>();
-    for (var item : items) {
-      buffer.add(item);
+    if (items instanceof VList<T> xs) {
+      return xs;
     }
+    if (items instanceof List<T> list && list instanceof RandomAccess) {
+      return fromBuffer(list, empty());
+    }
+    return from(items.iterator());
+  }
 
-    var lst = VList.<T>empty();
+  // Only used with random-access lists. Build each node once, from back to front.
+  private static <T> VList<T> fromBuffer(List<T> buffer, VList<T> suffix) {
     for (int i = buffer.size() - 1; i >= 0; i--) {
-      lst = new Cons<>(buffer.get(i), lst);
+      suffix = suffix.prepend(buffer.get(i));
     }
-    return lst;
+    return suffix;
   }
 
-  /// O(n) - returns a list containing all elements of `prefix` followed by
-  /// all elements of `this` (i.e. `prefix ++ this`); preserves the relative
-  /// order of both lists and is stack safe.
+  /// O(length of prefix) - prepends all of `prefix` in order.
   default VList<A> prependAll(VList<A> prefix) {
-
-    var buf = new ArrayList<A>();
-    for (var x : prefix) {
-      buf.add(x);
-    }
-    var result = this;
-    for (int i = buf.size() - 1; i >= 0; i--) {
-      result = VList.cons(buf.get(i), result);
-    }
-    return result;
+    return prefix.append(this);
   }
 
-  /// O(n) - returns a list containing all elements of `this` followed by all
-  /// elements of `ys` (i.e. `this ++ ys`); preserves the relative order of
-  /// both lists (avoids recursion)
+  /// O(n) - copies this list's nodes and shares `ys`.
   default VList<A> append(VList<A> ys) {
-    var xs = this;
-    if (xs.isEmpty()) {
+    if (ys.isEmpty()) {
+      return this;
+    }
+    if (isEmpty()) {
       return ys;
     }
-    var buffer = new ArrayList<A>();
-    while (!xs.isEmpty()) {
-      buffer.add(xs.head());
-      xs = xs.tail();
-    }
-    var result = ys;
-    for (int i = buffer.size() - 1; i >= 0; i--) {
-      result = new Cons<>(buffer.get(i), result);
-    }
-    return result;
+    return fromBuffer(asMutableList(), ys);
   }
 
-  default VList<A> filter(Predicate<A> pred) {
-    return foldRight(
-        empty(),
-        (x, acc) -> {
-          if (pred.test(x)) {
-            return cons(x, acc);
-          } else {
-            return acc;
-          }
-        });
+  /// O(n) - keeps matching elements, testing each once from left to right.
+  default VList<A> filter(Predicate<? super A> pred) {
+    var prefix = new ArrayList<A>();
+    var xs = this;
+    while (true) {
+      // Copy a run of matches only if something after it needs removing.
+      // The last run can be shared with the input, even when it is the whole list.
+      var rejected = xs.dropWhile(pred);
+      if (rejected.isEmpty()) {
+        return fromBuffer(prefix, xs);
+      }
+      while (xs != rejected) {
+        prefix.add(xs.head());
+        xs = xs.tail();
+      }
+      xs = rejected.tail();
+    }
   }
 
-  /// O(n) - returns true only if this list contains {@code item}; false otherwise.
+  /// O(n) - splits this list into matches and non-matches, preserving order in both.
+  default Pair<VList<A>, VList<A>> partition(Predicate<? super A> p) {
+    var matches = new ArrayList<A>();
+    var others = new ArrayList<A>();
+    for (var item : this) {
+      if (p.test(item)) {
+        matches.add(item);
+      } else {
+        others.add(item);
+      }
+    }
+    return Pair.of(from(matches), from(others));
+  }
+
+  /// O(n) - counts elements satisfying `p`.
+  default int count(Predicate<? super A> p) {
+    int count = 0;
+    for (var item : this) {
+      if (p.test(item)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /// O(n) - returns true only if this list contains `item`.
   default boolean contains(A item) {
     for (var x : this) {
       if (Objects.equals(x, item)) {
@@ -283,43 +364,38 @@ public sealed interface VList<A> extends Iterable<A> {
     return false;
   }
 
-  /// O(1) - returns the head wrapped in a {@link Maybe.Some} if it exists;
-  /// {@link Maybe.None} otherwise.
+  /// O(1) - returns the head wrapped in a [Maybe.Some], or [Maybe.None] on an empty list.
   default Maybe<A> headMaybe() {
     return switch (this) {
       case Cons(var x, _) -> Maybe.of(x);
-      case Empty<A> _ -> Maybe.none();
+      case Empty() -> Maybe.none();
     };
   }
 
   /// O(n) - returns a new VList with elements from {@code this} list in
   /// reverse order.
   default VList<A> reverse() {
+    if (isEmpty() || tail().isEmpty()) {
+      return this;
+    }
     var reversed = VList.<A>empty();
-    var current = this;
-    while (!current.isEmpty()) {
-      var head = current.head();
-      current = current.tail();
-      reversed = new Cons<>(head, reversed);
+    for (var x : this) {
+      reversed = reversed.prepend(x);
     }
     return reversed;
   }
 
-  /// O(n) - (left) folds the list into a single value of type {@code B};
-  /// is stack safe.
+  /// O(n) - folds the list from left to right into a single value of type `B`.
+  /// The fold is stack safe.
   default <B> B fold(B initial, BiFunction<B, A, B> f) {
     return foldLeft(initial, f);
   }
 
-  /// O(n) - folds the list into a single value of type {@code B} from left
-  /// to right according to function {@code f} (a -> b -> c) -- which carries
-  /// an accumulator (stack safe)
+  /// O(n) - applies `f(accumulator, element)` from left to right.
   default <B> B foldLeft(B initial, BiFunction<B, A, B> f) {
     B acc = initial;
-    var curr = this;
-    while (!curr.isEmpty()) {
-      acc = f.apply(acc, curr.head());
-      curr = curr.tail();
+    for (var x : this) {
+      acc = f.apply(acc, x);
     }
     return acc;
   }
@@ -333,6 +409,16 @@ public sealed interface VList<A> extends Iterable<A> {
       }
     }
     return false;
+  }
+
+  /// O(n) - returns true on an empty list. Stops at the first counterexample.
+  default boolean forall(Predicate<? super A> p) {
+    for (var item : this) {
+      if (!p.test(item)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// O(n) - returns the first item in this list that satisfies `p`, if any.
@@ -368,12 +454,11 @@ public sealed interface VList<A> extends Iterable<A> {
     return Maybe.none();
   }
 
+  /// O(n) - applies `f(element, accumulator)` from right to left without recursion.
   default <B> B foldRight(B initial, BiFunction<A, B, B> f) {
     var stack = new ArrayDeque<A>();
-    var current = this;
-    while (!current.isEmpty()) {
-      stack.push(current.head());
-      current = current.tail();
+    for (var x : this) {
+      stack.push(x);
     }
     B acc = initial;
     while (!stack.isEmpty()) {
@@ -382,197 +467,166 @@ public sealed interface VList<A> extends Iterable<A> {
     return acc;
   }
 
+  /// O(n) - returns a mutable copy of this list.
   default List<A> asMutableList() {
     var result = new ArrayList<A>();
     for (var x : this) {
       result.add(x);
     }
     return result;
-    // more functional version of above :
-    //        return foldLeft(
-    //                new ArrayList<>(),
-    //                (acc, x) -> {
-    //                    acc.add(x);
-    //                    return acc;
-    //                });
   }
 
+  /// O(n) - applies `f` once per element, from left to right.
   default <B> VList<B> map(Function<A, B> f) {
-    return foldRight(VList.empty(), (x, acc) -> cons(f.apply(x), acc));
+    var buffer = new ArrayList<B>();
+    for (var x : this) {
+      buffer.add(Objects.requireNonNull(f.apply(x)));
+    }
+    return from(buffer);
   }
 
+  /// O(n + output size) - applies `f` from left to right and concatenates the results.
   default <B> VList<B> flatMap(Function<A, VList<B>> f) {
-    return foldRight(VList.<B>empty(), (x, acc) -> f.apply(x).append(acc));
-  }
-
-  /// O(n) - flattens `as` into a list
-  static <A> VList<A> flatten(VList<VList<A>> as) {
-    var buffer = new ArrayList<A>();
-    for (var lst : as) {
-      for (var x : lst) {
-        buffer.add(x);
+    var buffer = new ArrayList<B>();
+    for (var x : this) {
+      for (var y : f.apply(x)) {
+        buffer.add(y);
       }
     }
-    return VList.from(buffer);
+    return from(buffer);
   }
 
+  /// O(n + output size) - concatenates the inner lists in order.
+  static <A> VList<A> flatten(VList<VList<A>> as) {
+    return as.flatMap(Function.identity());
+  }
+
+  /// O(n) expected - builds a map from pairs. For repeated keys the last value wins.
   static <K, V> VHashMap<K, V> toMap(VList<Pair<K, V>> pairs) {
-    var result = VHashMap.<K, V>empty();
-    for (var p : pairs) {
-      result = result.insert(p.first(), p.second());
-    }
-    return result;
+    return VHashMap.from(pairs);
   }
 
-  /// O(n) — forms a pair of lists using the conversion function `f`
-  /// that maps an element `A` to a `Pair<L,R>`; order of resulting list of pairs follows
-  /// ordering of this list.
+  /// O(min(n, m)) - pairs corresponding elements up to the end of the shorter list.
+  default <B> VList<Pair<A, B>> zip(VList<B> ys) {
+    return zipWith(ys, Pair::of);
+  }
+
+  /// O(min(n, m)) - combines corresponding elements from left to right.
+  default <B, C> VList<C> zipWith(
+      VList<B> ys, BiFunction<? super A, ? super B, ? extends C> f) {
+    var buffer = new ArrayList<C>();
+    var xs = this;
+    while (xs instanceof Cons<A> left && ys instanceof Cons<B> right) {
+      buffer.add(Objects.requireNonNull(f.apply(left.head(), right.head())));
+      xs = left.rest();
+      ys = right.rest();
+    }
+    return from(buffer);
+  }
+
+  /// O(n) - maps to pairs and collects each side in input order.
   default <L, R> Pair<VList<L>, VList<R>> unzip(Function<A, Pair<L, R>> f) {
-    var leftList = VList.<L>empty();
-    var rightList = VList.<R>empty();
-    for (A x : this) {
-      var p = f.apply(x);
-      leftList = VList.cons(p.first(), leftList);
-      rightList = VList.cons(p.second(), rightList);
+    var left = new ArrayList<L>();
+    var right = new ArrayList<R>();
+    for (var x : this) {
+      var pair = f.apply(x);
+      left.add(pair.first());
+      right.add(pair.second());
     }
-    return Pair.of(leftList.reverse(), rightList.reverse());
+    return Pair.of(from(left), from(right));
   }
 
+  /// O(n) - splits `xs` in half, sharing the right half.
+  /// A single element goes on the left. For longer odd lists the right half gets one more.
   static <A> Pair<VList<A>, VList<A>> splitHalf(VList<A> xs) {
-    int len = xs.length();
-    if (len <= 1) {
-      return Pair.of(xs, VList.empty());
+    if (xs.isEmpty() || xs.tail().isEmpty()) {
+      return Pair.of(xs, empty());
     }
-    int splitPoint = len / 2;
-
-    var left = VList.<A>empty();
-    var cur = xs;
-
-    for (int i = 0; i < splitPoint; i++) {
-      left = VList.cons(cur.head(), left);
-      cur = cur.tail();
-    }
-    left = left.reverse();
-    var right = cur;
-
-    return Pair.of(left, right);
+    var right = xs.drop(xs.length() / 2);
+    return Pair.of(xs.prefixBefore(right), right);
   }
 
   /// O(n log n) - returns this list sorted via the passed {@code order}
   /// comparator.
-  default VList<A> sortBy(Comparator<A> order) {
+  default VList<A> sortBy(Comparator<? super A> order) {
     return sort(this, order);
   }
 
-  default <B> VList<A> sortBy(Function<A, B> key, Comparator<B> keyOrder) {
+  /// O(n log n) - sorts by the extracted keys, preserving order for ties.
+  default <B> VList<A> sortBy(
+      Function<? super A, ? extends B> key, Comparator<? super B> keyOrder) {
     return VList.sort(this, Comparator.comparing(key, keyOrder));
   }
 
   /// O(n log n) - sorts the provided list {@code xs} of orderable items
   /// {@code T}.
-  static <T extends Comparable<T>> VList<T> sort(VList<T> xs) {
+  static <T extends Comparable<? super T>> VList<T> sort(VList<T> xs) {
     return sort(xs, T::compareTo);
   }
 
-  /// O(n log n) - sorts the provided list {@code xs} of via the passed
-  /// {@code order} comparator. This is stable (merge) sort
-  /// (use of `<=` in first while in {@link #merge(VList, VList, Comparator)}).
-  ///
-  /// Argument for stability (courtesy of gemini ... so maybe take with grain of salt :-)
-  ///  "Because every recursive call to `merge` now resolves ties in favour of
-  ///   the left-hand element due to use of `<=` in first while loop, no equal-key pair is
-  ///   ever reversed at any level, so the whole algorithm is stable."
-  ///
-  /// So ours is "stable", but not "in place" since we can't sort within the same list
-  /// without creating a new one (since this is an immutable list)
-  static <T> VList<T> sort(VList<T> xs, Comparator<T> order) {
+  /// O(n log n) - uses the stable sort on a private copy. The input remains unchanged.
+  static <T> VList<T> sort(VList<T> xs, Comparator<? super T> order) {
     if (xs.isEmpty() || xs.tail().isEmpty()) {
       return xs;
     }
-    var lr = splitHalf(xs);
-    var left = lr.first();
-    var right = lr.second();
-
-    var leftSorted = sort(left, order);
-    var rightSorted = sort(right, order);
-    return merge(leftSorted, rightSorted, order);
+    var buffer = xs.asMutableList();
+    buffer.sort(order);
+    return from(buffer);
   }
 
-  private static <T> VList<T> merge(VList<T> a, VList<T> b, Comparator<T> order) {
-    var result = new ArrayList<T>();
-    while (!a.isEmpty() && !b.isEmpty()) {
-      var x = a.head();
-      var y = b.head();
-      if (order.compare(x, y) <= 0) {
-        result.add(x);
-        a = a.tail();
-      } else {
-        // x > y
-        result.add(y);
-        b = b.tail();
-      }
-    }
-    // take any leftovers:
-    while (!a.isEmpty()) {
-      result.add(a.head());
-      a = a.tail();
-    }
-    while (!b.isEmpty()) {
-      result.add(b.head());
-      b = b.tail();
-    }
-    return VList.from(result);
-  }
-
-  // ported from scala: Iterable#groupBy(..)
+  /// O(n) expected - groups by key, preserving input order within each group.
   default <K> VHashMap<K, VList<A>> groupBy(Function<A, K> f) {
-    var m = new HashMap<K, VList<A>>();
-    for (var elem : this) {
-      var key = f.apply(elem);
-      m.put(key, VList.cons(elem, m.getOrDefault(key, VList.empty())));
+    var groups = new HashMap<K, VList<A>>();
+    for (var x : this) {
+      var key = Objects.requireNonNull(f.apply(x));
+      groups.put(key, groups.getOrDefault(key, VList.empty()).prepend(x));
     }
-
-    // reverse each list so the order matches the original traversal
-    var result = VHashMap.<K, VList<A>>empty();
-    for (var e : m.entrySet()) {
-      result = result.insert(e.getKey(), e.getValue().reverse());
+    var result = new VHashMap.Builder<K, VList<A>>();
+    for (var group : groups.entrySet()) {
+      result.put(group.getKey(), group.getValue().reverse());
     }
-    return result;
+    return result.build();
   }
 
+  /// O(1) - returns an iterator starting at the head of this list.
   @Override
   default Iterator<A> iterator() {
     return new VListIter<>(this);
   }
 
+  /// An iterator over the elements of a [VList] from left to right.
   class VListIter<A> implements Iterator<A> {
 
     private VList<A> cur;
 
+    /// O(1) - starts at the head of `start`.
     public VListIter(VList<A> start) {
       this.cur = start;
     }
 
+    /// O(1) - returns true if another element remains.
     @Override
     public boolean hasNext() {
       return !cur.isEmpty();
     }
 
+    /// O(1) - returns the next element and advances the iterator.
     @Override
     public A next() {
-      if (cur.isEmpty()) {
-        throw new NoSuchElementException();
+      if (cur instanceof Cons<A> node) {
+        cur = node.rest();
+        return node.head();
       }
-      A elem = cur.head();
-      cur = cur.tail();
-      return elem;
+      throw new NoSuchElementException();
     }
   }
 
+  /// O(n + output size) - joins the elements with `sep`.
   default String mkString(String sep) {
     return Utils.mkString(this, sep);
   }
 
+  /// O(n + output size) - joins the elements with `delimiter` between `left` and `right`.
   default String mkString(String left, String delimiter, String right) {
     return Utils.mkString(this, left, delimiter, right);
   }

@@ -2,14 +2,19 @@ package io.github.dt;
 
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
-/// An optional value that is either [Some] or [None].
+/// An optional value that is either [Some] or [None]. Use [#of(Object)] to convert
+/// a nullable reference. A [Some] always holds a non-null value.
 public sealed interface Maybe<A> {
   static <T> Maybe<T> of(T value) {
-    return (value == null) ? none() : new Some<>(value);
+    if (value == null) {
+      return none();
+    }
+    return new Some<>(value);
   }
 
   @SuppressWarnings("unchecked")
@@ -19,28 +24,32 @@ public sealed interface Maybe<A> {
 
   /// O(1) - returns the wrapped value if present; otherwise returns `other`.
   default A getOrElse(A other) {
-    return isEmpty() ? other : get();
+    return switch (this) {
+      case Some(var value) -> value;
+      case None() -> other;
+    };
   }
 
   /// O(1) - returns the wrapped value if present; otherwise evaluates `supplier`.
   default A getOrElse(Supplier<A> supplier) {
-    return isEmpty() ? supplier.get() : get();
+    return switch (this) {
+      case Some(var value) -> value;
+      case None() -> supplier.get();
+    };
   }
 
   /// O(1) - returns the wrapped value if present; otherwise returns `null`.
   default A orNull() {
-    return isEmpty() ? null : get();
+    return switch (this) {
+      case Some(var value) -> value;
+      case None() -> null;
+    };
   }
 
   /// O(1) - returns the wrapped value.
   ///
   /// @throws NoSuchElementException if this is [None].
-  default A get() {
-    return switch (this) {
-      case Some(var x) -> x;
-      case None<?> _ -> throw new UnsupportedOperationException("get called on None");
-    };
-  }
+  A get();
 
   default boolean isEmpty() {
     return this instanceof Maybe.None<A>;
@@ -58,7 +67,7 @@ public sealed interface Maybe<A> {
   default boolean contains(A item) {
     return switch (this) {
       case Some(var x) -> x.equals(item);
-      case None<A> _ -> false;
+      case None() -> false;
     };
   }
 
@@ -67,19 +76,19 @@ public sealed interface Maybe<A> {
     return isEmpty() || p.test(this.get());
   }
 
-  /// O(1) - maps `f` over the wrapped value if present.
+  /// O(1) - maps `f` over the wrapped value if present. A null result becomes [None].
   default <B> Maybe<B> map(Function<A, B> f) {
     return switch (this) {
-      case Maybe.None<?> _ -> none();
-      case Some(var x) -> new Some<>(f.apply(x));
+      case None() -> none();
+      case Some(var x) -> of(f.apply(x));
     };
   }
 
   /// O(1) - flatmaps `f` over the wrapped value if present.
   default <B> Maybe<B> flatMap(Function<A, Maybe<B>> f) {
     return switch (this) {
-      case Maybe.None<?> _ -> Maybe.none();
-      case Maybe.Some(var x) -> f.apply(x);
+      case None() -> none();
+      case Some(var x) -> Objects.requireNonNull(f.apply(x));
     };
   }
 
@@ -87,26 +96,33 @@ public sealed interface Maybe<A> {
   default boolean exists(Predicate<A> p) {
     return switch (this) {
       case Some(var x) -> p.test(x);
-      default -> false;
+      case None() -> false;
     };
   }
 
   /// O(1) - applies `f` to the wrapped value if present.
-  default <U> void foreach(Function<A, U> f) {
-    if (!isEmpty()) {
-      f.apply(this.get());
+  default void ifPresent(Consumer<? super A> f) {
+    if (this instanceof Some(var value)) {
+      f.accept(value);
     }
   }
 
-  final class None<A> implements Maybe<A> {
+  /// Like [#ifPresent(Consumer)], ignoring the function's return value.
+  default <U> void foreach(Function<A, U> f) {
+    ifPresent(value -> f.apply(value));
+  }
 
+  record None<A>() implements Maybe<A> {
     public static final None<?> Instance = new None<>();
-
-    private None() {}
 
     @Override
     public A get() {
       throw new NoSuchElementException("option is empty");
+    }
+
+    @Override
+    public String toString() {
+      return "None";
     }
 
     @Override
@@ -116,22 +132,18 @@ public sealed interface Maybe<A> {
   }
 
   record Some<A>(A value) implements Maybe<A> {
+    public Some {
+      Objects.requireNonNull(value);
+    }
+
     @Override
     public A get() {
       return value;
     }
 
     @Override
-    public boolean equals(Object o) {
-      return switch (o) {
-        case Some(var ov) -> this.value.equals(ov);
-        default -> false;
-      };
-    }
-
-    @Override
-    public int hashCode() {
-      return Objects.hashCode(value);
+    public String toString() {
+      return "Some(" + value + ")";
     }
   }
 }

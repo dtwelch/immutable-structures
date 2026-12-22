@@ -1,53 +1,27 @@
 # immutable-structures
 
-Persistent immutable data structures for recent JDKs (25+).
+Persistent lists, hash maps and hash sets for Java 25+.
 
-The current surface area is intentionally small: a list, a hash map, a hash set,
-and a few support types built around them.
-
-## maven dependency:
-```
+```xml
 <dependency>
     <groupId>io.github.dtwelch</groupId>
     <artifactId>immutable-structures</artifactId>
-    <version>0.1.1</version>
+    <version>0.1.2</version>
 </dependency>
 ```
 
-## currently supported collections:
+```java
+import io.github.dt.*;
 
-- `VList`: singly linked persistent list
-- `VHashMap`: persistent hash map based on a hash array mapped trie
-- `VHashSet`: persistent hash set built on top of `VHashMap`
+var squares = VList.range(1, 11).map(x -> x * x);
+var sum = squares.filter(x -> x % 2 == 0).foldLeft(0, Integer::sum); // 220
+```
 
-## runtimes at a glance:
+`VList` is singly linked. Prepending and taking the tail cost O(1).
+Both `length()` and `size()` cost O(n). `VHashMap` and `VHashSet` use a
+hash array mapped trie with expected O(1) lookup, insertion and removal.
 
-- `VList.cons`: `O(1)`
-- `VList.head`: `O(1)`
-- `VList.tail`: `O(1)`
-- `VList.take`: `O(min(n, length))`
-- `VList.append`: `O(n)`
-- `VList.reverse`: `O(n)`
-- `VHashMap.lookup`: typical `O(1)`
-- `VHashMap.insert`: typical `O(1)`
-- `VHashMap.remove`: `O(n)` in the current implementation
-- `VHashSet.contains`: typical `O(1)`
-- `VHashSet.insert`: typical `O(1)`
-- `VHashSet.remove`: `O(n)` in the current implementation
+Stored values are non-null. `Maybe.of(null)` and a null result from `Maybe.map` give `None`.
 
-## auxiliary (potentially useful) types:
-
-`Maybe`, `Result`, `Validation`, `Pair`, `Unit`, and the small function interfaces
-support the core collections.
-
-## Notes
-
-- The published Maven coordinates are currently `io.github.dtwelch:immutable-structures`.
-- `VHashMap` expects non-null keys (see doc/ for the original lean4 implementation).
-- most of the auxiliary (collection) types allow pattern matching as does `VList`
-- the `Validation` type is modeled after the scala3 version used in the frontend checking pipeline in the 
-[flix](https://github.com/flix/flix) compiler (which  I believe in turn was inspired by the haskell 
-library version)
-## License
-
-BSD 3-Clause. See [LICENSE](LICENSE).
+[Collection reference (two-page PDF)](docs/collections.pdf) ·
+[Releasing](docs/releasing.md) · [BSD 3-Clause](LICENSE)

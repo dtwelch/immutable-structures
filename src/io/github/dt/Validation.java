@@ -1,24 +1,44 @@
 package io.github.dt;
 
 import java.util.ArrayList;
+import java.util.Objects;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /// A validation that is either [Success] or [Failure].
 ///
-/// Unlike a plain either/result type, failures accumulate a list of errors of type `E`.
+/// As in the Flix compiler, combining validations accumulates errors in input order.
+/// A [Result] stops at the first error.
 ///
 /// @param <T> the type of some successfully computed result.
 /// @param <E> the type of errors that are accumulated.
 public sealed interface Validation<T, E> {
   record Success<T, E>(T t) implements Validation<T, E> {
+    public Success {
+      Objects.requireNonNull(t);
+    }
+
+    @Override
+    public String toString() {
+      return "Success(" + t + ")";
+    }
+
     @Override
     public VList<E> errors() {
       return VList.empty();
     }
   }
 
-  record Failure<T, E>(VList<E> errors) implements Validation<T, E> {}
+  record Failure<T, E>(VList<E> errors) implements Validation<T, E> {
+    public Failure {
+      Objects.requireNonNull(errors);
+    }
+
+    @Override
+    public String toString() {
+      return "Failure(" + errors + ")";
+    }
+  }
 
   /// O(1) - converts this validation to a [Result].
   default Result<T, VList<E>> toResult() {
@@ -30,10 +50,7 @@ public sealed interface Validation<T, E> {
 
   VList<E> errors();
 
-  // companion operations
-
-  // don't use this, use successNil(), successNone() for versions with
-  // non-wildcard types
+  // Cache the two parameter-independent empty successes.
   final class Lazy {
 
     private Lazy() {}
@@ -66,35 +83,44 @@ public sealed interface Validation<T, E> {
     return new Validation.Failure<>(errors);
   }
 
-  /// O(n + accumulated-error-size) - sequences `xs`, accumulating any failures.
+  /// Collects successes or all errors in input order.
   static <T, E> Validation<VList<T>, E> sequence(Iterable<Validation<T, E>> xs) {
-    var acc = Validation.<T, E>successNil();
-    for (var x : xs) {
-      acc =
-          switch (Pair.of(x, acc)) {
-            case Pair(Success(var curVal), Success(var accVal)) ->
-                success(VList.cons(curVal, accVal));
-            case Pair(Success(_), Failure(var accErrors)) -> fail(accErrors);
-            case Pair(Failure(var curErrors), Success(_)) -> fail(curErrors);
-            case Pair(Failure(var currErrors), Failure(var accErrors)) ->
-                fail(currErrors.append(accErrors));
-          };
-    }
-    return acc;
+    return traverse(xs, Function.identity());
   }
 
-  /// O(n + accumulated-error-size + cost(f)) - traverses `xs`, accumulating any failures.
+  /// O(n + number of errors) - visits every input once, preserving error order.
   static <T, S, E> Validation<VList<S>, E> traverse(
       Iterable<T> xs, Function<T, Validation<S, E>> f) {
-    return fastTraverse(xs, f);
+    var values = new ArrayList<S>();
+    var errors = new ArrayList<E>();
+    // A failure can have an empty error list.
+    boolean failed = false;
+    for (var x : xs) {
+      switch (f.apply(x)) {
+        case Success(var value) -> {
+          if (!failed) {
+            values.add(value);
+          }
+        }
+        case Failure(var es) -> {
+          if (!failed) {
+            failed = true;
+            values.clear();
+          }
+          es.forEach(errors::add);
+        }
+      }
+    }
+    if (failed) {
+      return fail(VList.from(errors));
+    }
+    return success(VList.from(values));
   }
-
-  // todo todo (traverseNel potentially)
 
   static <T, S, E> Validation<Maybe<S>, E> traverseOpt(
       Maybe<T> o, Function<T, Validation<S, E>> f) {
     return switch (o) {
-      case Maybe.None<T> _ -> successNone();
+      case Maybe.None() -> successNone();
       case Maybe.Some(var x) ->
           switch (f.apply(x)) {
             case Success(var t) -> success(Maybe.of(t));
@@ -103,54 +129,10 @@ public sealed interface Validation<T, E> {
     };
   }
 
-  // T = input type in the iterable
-  // f = a mapping function that maps a given input element i : T, to a
-  // validation
-  //     consisting of a some result of type R and any errors (of type E)
-  // NOTE: private static ok in interfaces since jdk9 (didn't realize)
-  private static <T, S, E> Validation<VList<S>, E> fastTraverse(
-      Iterable<T> xs, Function<T, Validation<S, E>> f) {
-    // check if the sequence is empty.
-    if (!xs.iterator().hasNext()) {
-      return Validation.success(VList.empty());
-    }
-
-    // two mutable arrays to hold the intermediate results.
-    var successValues = new ArrayList<S>();
-    var failureStream = new ArrayList<VList<E>>();
-
-    // flag to signal errors
-    var isFatal = false;
-
-    // apply f to each element and collect the results.
-    for (T x : xs) {
-      var res = f.apply(x);
-      switch (res) {
-        case Success<S, E> s -> successValues.add(s.t);
-        case Failure<S, E> s -> {
-          failureStream.add(s.errors);
-          isFatal = true;
-        }
-      }
-    }
-
-    // check whether we were successful or not
-    if (isFatal) {
-      var acc = VList.<E>empty();
-      for (var fail : failureStream) {
-        acc = acc.append(fail);
-      }
-      return fail(acc);
-    } else {
-      return success(VList.from(successValues));
-    }
-  }
-
   /// O(1) - flattens a nested validation while preserving any accumulated errors.
   private static <U, E> Validation<U, E> flatten(Validation<Validation<U, E>, E> t1) {
     return switch (t1) {
-      case Success(Success(var t)) -> Validation.success((U) t);
-      case Success(Failure(var e)) -> Validation.fail(e);
+      case Success(var result) -> result;
       case Failure(VList<E> errors) -> Validation.fail(errors);
     };
   }
@@ -158,11 +140,9 @@ public sealed interface Validation<T, E> {
   /// O(1 + combined-error-size) - applies a validated function to a validated value.
   private static <T1, U, E> Validation<U, E> ap(
       Validation<Function<T1, U>, E> f, Validation<T1, E> t1) {
-    return switch (Pair.of(f, t1)) {
-      case Pair(Success(var g), Success(var v)) -> success(g.apply(v));
-      case Pair(Success(_), Failure(var e2)) -> fail(e2);
-      case Pair(Failure(var e1), Success(_)) -> fail(e1);
-      case Pair(Failure(var e1), Failure(var e2)) -> fail(e1.append(e2));
+    return switch (f) {
+      case Success(var g) -> mapN(t1, g);
+      case Failure(var errors) -> fail(errors.append(t1.errors()));
     };
   }
 
@@ -254,7 +234,7 @@ public sealed interface Validation<T, E> {
   static <T1, U, E> Validation<U, E> flatMapN(
       Validation<T1, E> t1, Function<T1, Validation<U, E>> f) {
     return switch (t1) {
-      case Success(var v1) -> f.apply(v1);
+      case Success(var v1) -> Objects.requireNonNull(f.apply(v1));
       case Failure(var errors) -> fail(errors);
     };
   }
@@ -307,13 +287,19 @@ public sealed interface Validation<T, E> {
     return flatten(ap(mapN(t1, t2, t3, t4, t5, curry(f)), t6));
   }
 
-  /// O(n + cost(f)) - folds `xs` from left to right through a validating step function.
-  public static <In, Out, E> Validation<Out, E> fold(
-      Iterable<In> xs, Out zero, java.util.function.BiFunction<Out, In, Validation<Out, E>> f) {
-    var acc = Validation.<Out, E>success(zero);
+  /// Folds from left to right, stopping at the first failure.
+  static <In, Out, E> Validation<Out, E> fold(
+      Iterable<In> xs, Out zero, BiFunction<Out, In, Validation<Out, E>> f) {
+    var acc = Objects.requireNonNull(zero);
     for (var x : xs) {
-      acc = Validation.flatMapN(acc, out -> f.apply(out, x));
+      var next = f.apply(acc, x);
+      switch (next) {
+        case Success(var value) -> acc = value;
+        case Failure(_) -> {
+          return next;
+        }
+      }
     }
-    return acc;
+    return success(acc);
   }
 }

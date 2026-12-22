@@ -1,12 +1,13 @@
 package io.github.dt;
 
 import java.lang.reflect.Array;
-import java.util.Arrays;
 
 public final class Utils {
 
   private Utils() {}
 
+  /// Returns the varargs array itself. Passing an existing array shares that array.
+  /// In generic code its runtime component type can be the erased type.
   @SafeVarargs
   public static <T> T[] arrayOf(T... items) {
     return items;

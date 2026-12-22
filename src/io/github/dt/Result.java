@@ -1,6 +1,7 @@
 package io.github.dt;
 
 import java.util.ArrayList;
+import java.util.Objects;
 import java.util.function.Function;
 
 /// A result that is either [Ok] or [Err].
@@ -8,9 +9,27 @@ import java.util.function.Function;
 /// @param <T> the type of the value.
 /// @param <E> the type of the error.
 public sealed interface Result<T, E> {
-  record Ok<T, E>(T t) implements Result<T, E> {}
+  record Ok<T, E>(T t) implements Result<T, E> {
+    public Ok {
+      Objects.requireNonNull(t);
+    }
 
-  record Err<T, E>(E e) implements Result<T, E> {}
+    @Override
+    public String toString() {
+      return "Ok(" + t + ")";
+    }
+  }
+
+  record Err<T, E>(E e) implements Result<T, E> {
+    public Err {
+      Objects.requireNonNull(e);
+    }
+
+    @Override
+    public String toString() {
+      return "Err(" + e + ")";
+    }
+  }
 
   static <T, E> Result<T, E> ok(T t) {
     return new Ok<>(t);
@@ -61,7 +80,7 @@ public sealed interface Result<T, E> {
   /// O(1) - flatmaps `f` over the wrapped success value if present.
   default <B> Result<B, E> flatMap(Function<T, Result<B, E>> f) {
     return switch (this) {
-      case Ok(var t) -> f.apply(t);
+      case Ok(var t) -> Objects.requireNonNull(f.apply(t));
       case Err(var e) -> err(e);
     };
   }
@@ -78,28 +97,17 @@ public sealed interface Result<T, E> {
   ///
   /// Returns the first error value encountered, if any.
   static <T, E> Result<VList<T>, E> sequence(VList<Result<T, E>> xs) {
-    var result = new ArrayList<T>();
-    for (var res : xs) {
-      switch (res) {
-        case Ok(var r) -> result.add(r);
-        case Err(var err) -> {
-          return err(err);
-        }
-      }
-    }
-    return ok(VList.from(result));
+    return traverse(xs, Function.identity());
   }
 
-  /// O(n + cost(f)) - applies `f` to each element in `xs`.
+  /// O(n) plus the cost of applying `f` to each visited element in `xs`.
   ///
   /// Returns the first error produced by `f`, or the collected success values otherwise.
   static <T, S, E> Result<VList<S>, E> traverse(Iterable<T> xs, Function<T, Result<S, E>> f) {
     var result = new ArrayList<S>();
     for (T x : xs) {
       switch (f.apply(x)) {
-        // case 1: ok, add to the list
         case Ok(var ok) -> result.add(ok);
-        // case 2: error, short-circuit
         case Err(var e) -> {
           return err(e);
         }
