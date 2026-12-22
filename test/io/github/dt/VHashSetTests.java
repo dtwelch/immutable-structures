@@ -1,12 +1,21 @@
 package io.github.dt;
 
+import static io.github.dt.VHashSet.of;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
+
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public final class VHashSetTests {
 
@@ -318,5 +327,133 @@ public final class VHashSetTests {
     var a = VHashSet.of("x", "y");
     var b = VHashSet.of("y", "x");
     Assertions.assertEquals(a.hashCode(), b.hashCode());
+  }
+
+  // Cases shared with Flix 0.80.0 TestSet. Hash traversal need not be sorted.
+  private static final VHashSet<Integer> empty = VHashSet.empty();
+
+  static Stream<Arguments> parityExamples() {
+    return Stream.of(
+        arguments(empty, empty, of()),
+        arguments(of(1), empty, of(false)),
+        arguments(of(2), of(2), of(true)),
+        arguments(of(1, -1), empty, of(false)),
+        arguments(of(1, -12), of(-12), of(true, false)),
+        arguments(of(16, -1), of(16), of(true, false)),
+        arguments(of(12, -12), of(12, -12), of(true)),
+        arguments(of(12, -12, 1, 14), of(12, -12, 14), of(true, false)),
+        arguments(of(12, -12, 1, 14, 7, 88, -91), of(12, -12, 14, 88), of(true, false)),
+        arguments(of(12, -12, 122, 14), of(12, -12, 122, 14), of(true)),
+        arguments(of(123, -123, 1223, 141), empty, of(false)),
+        arguments(of(-33, -1, 12, 1, 34, 88, 7, 77, 31, 7, -92, 841),
+            of(12, 34, 88, -92), of(true, false)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("parityExamples")
+  void mapAndFilter(VHashSet<Integer> xs, VHashSet<Integer> evens, VHashSet<Boolean> parities) {
+    Assertions.assertEquals(parities, xs.map(x -> x % 2 == 0));
+    Assertions.assertEquals(evens, xs.filter(x -> x % 2 == 0));
+    var flatMapped = xs.flatMap(x -> {
+      if (x % 2 == 0) {
+        return of(x);
+      }
+      return empty;
+    });
+    Assertions.assertEquals(evens, flatMapped);
+    Assertions.assertEquals(xs.toList().find(x -> x % 2 == 0), xs.find(x -> x % 2 == 0));
+    Assertions.assertEquals(!evens.isEmpty(), xs.exists(x -> x % 2 == 0));
+    Assertions.assertEquals(xs.equals(evens), xs.forall(x -> x % 2 == 0));
+    Assertions.assertEquals(xs, evens.union(xs.difference(evens)));
+    Assertions.assertTrue(evens.subsetOf(xs));
+    Assertions.assertEquals(xs.isEmpty(), xs.size() == 0);
+  }
+
+  @Test
+  void mapCollapsesEqualResults() {
+    Assertions.assertEquals(of(2, 5, 7, 4), of(11, 5, 16, 4).map(x -> x % 9));
+    Assertions.assertEquals(of(5, 1, 0, -8), of(0, 5, 1, -9, -8).map(x -> x % 9));
+    Assertions.assertEquals(of(0, 5, 7, 1, 2), of(0, 5, 1, 10, 7, 19, 28, 2).map(x -> x % 9));
+    Assertions.assertThrows(NullPointerException.class, () -> of(1).map(_ -> null));
+  }
+
+  @Test
+  void flatMapUnionsAllResults() {
+    Assertions.assertEquals(of(1, 8, 16, 2, 4), of(1, 4, 8, 2).flatMap(x -> of(x, 2 * x)));
+    Assertions.assertEquals(of(1, 8, 24, 3, 2, 6, 9, 27, -5, -15, -1, -3),
+        of(1, 8, 3, 2, 9, -5, -1).flatMap(x -> of(x, 3 * x)));
+    Assertions.assertEquals(of(1, 8, 12, 3, 9, 2, 4, 6), of(1, 4, 3, 2).flatMap(x -> of(x, 2 * x, 3 * x)));
+  }
+
+  @Test
+  void iterationAndCallbacksVisitEachKeyOnce() {
+    var xs = VHashSet.from(VList.range(0, 2_000));
+    var seen = new ArrayList<Integer>();
+    Assertions.assertEquals(xs, xs.map(x -> {
+      seen.add(x);
+      return x;
+    }));
+    Assertions.assertEquals(VList.from(xs.iterator()), VList.from(seen));
+    Assertions.assertEquals(xs.toList(), VList.from(seen));
+    Assertions.assertEquals(xs.toList().foldLeft(100, (acc, x) -> (acc - x) * (x % 2 + 1)),
+        xs.foldLeft(100, (acc, x) -> (acc - x) * (x % 2 + 1)));
+    Assertions.assertEquals(100, empty.foldLeft(100, (_, _) -> Assertions.fail()));
+  }
+
+  @Test
+  void setOfRecordsSupportsRotation() {
+    record Cell(int x, int y) {}
+    var marks = of(new Cell(1, 2), new Cell(7, 0));
+    Assertions.assertEquals(of(new Cell(5, 1), new Cell(7, 7)), marks.map(c -> new Cell(7 - c.y(), c.x())));
+    Assertions.assertEquals(of(new Cell(1, 2), new Cell(7, 0)), marks);
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 1, 2, 3, 4, 5, 6, 16, 200})
+  void membershipAndRemoval(int n) {
+    var xs = VHashSet.from(VList.range(0, n));
+    Assertions.assertEquals(n == 0, xs.isEmpty());
+    Assertions.assertEquals(n, xs.size());
+    Assertions.assertSame(xs, xs.remove(-1));
+    Assertions.assertSame(xs, xs.filter(_ -> true));
+    Assertions.assertTrue(xs.filter(_ -> false).isEmpty());
+    Assertions.assertTrue(xs.difference(xs).isEmpty());
+    Assertions.assertEquals(xs, xs.union(empty));
+    Assertions.assertEquals(xs, empty.union(xs));
+    Assertions.assertEquals(xs.remove(1), xs.difference(of(1)));
+    Assertions.assertEquals(n > 1, xs.contains(1));
+    Assertions.assertEquals(n > 1, of(0, 1).subsetOf(xs));
+    Assertions.assertFalse(of(n).subsetOf(xs));
+    Assertions.assertEquals(xs, VHashSet.from(xs.toList()));
+  }
+
+  @Test
+  void subsetRequiresEveryMemberRegardlessOfInsertionOrder() {
+    Assertions.assertTrue(of(2, 1).subsetOf(of(1, 2)));
+    Assertions.assertFalse(of(3, 1).subsetOf(of(1, 2)));
+    var ten = VHashSet.from(VList.range(1, 11));
+    Assertions.assertTrue(of(10).subsetOf(ten));
+    Assertions.assertTrue(of(9, 1).subsetOf(ten));
+    Assertions.assertTrue(of(6, 5, 8).subsetOf(ten));
+    Assertions.assertFalse(of(10, 2, 3, 6, -1, 4).subsetOf(ten));
+  }
+
+  @Test
+  void randomUnionsAndDifferencesAgreeWithHashSet() {
+    var random = new Random(42);
+    for (int i = 0; i < 100; i++) {
+      var left = new HashSet<>(random.ints(200, -300, 300).boxed().toList());
+      var right = new HashSet<>(random.ints(i, -300, 300).boxed().toList());
+      var a = VHashSet.from(left);
+      var b = VHashSet.from(right);
+      var union = new HashSet<>(left);
+      union.addAll(right);
+      var difference = new HashSet<>(left);
+      difference.removeAll(right);
+      Assertions.assertEquals(VHashSet.from(union), a.union(b));
+      Assertions.assertEquals(VHashSet.from(difference), a.difference(b));
+      Assertions.assertEquals(left.containsAll(right), b.subsetOf(a));
+      Assertions.assertEquals(left, new HashSet<>(a.toList().asMutableList()));
+    }
   }
 }

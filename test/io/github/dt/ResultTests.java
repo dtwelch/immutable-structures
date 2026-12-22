@@ -1,9 +1,51 @@
 package io.github.dt;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Function;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class ResultTests {
+  @Test
+  void inspectBothCases() {
+    var ok = Result.<Integer, String>ok(1);
+    var err = Result.<Integer, String>err("oops");
+    Assertions.assertTrue(ok.isOk());
+    Assertions.assertFalse(ok.isError());
+    Assertions.assertFalse(err.isOk());
+    Assertions.assertTrue(err.isError());
+    Assertions.assertEquals("oops", err.getError());
+    Assertions.assertThrows(IllegalArgumentException.class, ok::getError);
+    Assertions.assertEquals(Maybe.of(1), ok.toMaybe());
+    Assertions.assertEquals(Maybe.none(), err.toMaybe());
+    Assertions.assertEquals(err, err.map(_ -> Assertions.fail()));
+    Assertions.assertEquals(err, err.flatMap(_ -> Assertions.fail()));
+    Assertions.assertEquals(err, ok.flatMap(_ -> err));
+  }
+
+  // TestResult.flix sequence05-07, plus the first-error rule for multiple failures.
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2, 3})
+  void sequenceAndTraverseStopAtFirstError(int position) {
+    var xs = VList.of(1, 2, 3);
+    Function<Integer, Result<Integer, Integer>> validate = x -> {
+      if (x < position) {
+        return Result.ok(x);
+      }
+      return Result.err(x);
+    };
+    Assertions.assertEquals(Result.err(position), Result.sequence(xs.map(validate)));
+    var seen = new ArrayList<Integer>();
+    var traversed = Result.traverse(xs, x -> {
+      seen.add(x);
+      return validate.apply(x);
+    });
+    Assertions.assertEquals(Result.err(position), traversed);
+    Assertions.assertEquals(List.of(1, 2, 3).subList(0, position), seen);
+  }
 
   @Test
   public void get01() {

@@ -1,10 +1,62 @@
 package io.github.dt;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 public final class MaybeTests {
+  static Stream<Arguments> flatMapExamples() {
+    return Stream.of(
+        Arguments.of(0, Maybe.of(0)),
+        Arguments.of(1, Maybe.none()),
+        Arguments.of(2, Maybe.of(4)),
+        Arguments.of(22, Maybe.of(44)));
+  }
+
+  // Flix TestOption covers each predicate on None, a match and a non-match.
+  @ParameterizedTest
+  @MethodSource("flatMapExamples")
+  void presenceAndPredicates(int i, Maybe<Integer> expected) {
+    var some = Maybe.of(i);
+    Assertions.assertTrue(some.nonEmpty());
+    Assertions.assertTrue(some.isDefined());
+    Assertions.assertFalse(some.isEmpty());
+    Assertions.assertEquals(i == 2, some.exists(x -> x == 2));
+    Assertions.assertEquals(i == 2, some.forall(x -> x == 2));
+    Assertions.assertEquals(Maybe.of(2 * i), some.map(x -> 2 * x));
+    var result = some.flatMap(x -> {
+      if (x == 1) {
+        return Maybe.none();
+      }
+      return Maybe.of(2 * x);
+    });
+    Assertions.assertEquals(expected, result);
+  }
+
+  @Test
+  void absenceSkipsCallbacks() {
+    var none = Maybe.<Integer>none();
+    Assertions.assertFalse(none.nonEmpty());
+    Assertions.assertFalse(none.isDefined());
+    Assertions.assertTrue(none.isEmpty());
+    Assertions.assertFalse(none.exists(_ -> Assertions.fail()));
+    Assertions.assertTrue(none.forall(_ -> Assertions.fail()));
+    Assertions.assertEquals(none, none.map(_ -> Assertions.fail()));
+    Assertions.assertEquals(none, none.flatMap(_ -> Assertions.fail()));
+  }
+
+  @Test
+  void ifPresentAcceptsAVoidMethod() {
+    var value = new AtomicInteger(21);
+    Maybe.<Integer>none().ifPresent(value::set);
+    Assertions.assertEquals(21, value.get());
+    Maybe.of(42).ifPresent(value::set);
+    Assertions.assertEquals(42, value.get());
+  }
 
   @Test
   void of01() {

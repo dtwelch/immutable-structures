@@ -1,14 +1,24 @@
 package io.github.dt;
 
+import static org.junit.jupiter.params.provider.Arguments.arguments;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.BiPredicate;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public final class VHashMapTests {
 
@@ -17,7 +27,7 @@ public final class VHashMapTests {
     @Override
     public int hashCode() {
       return 42;
-    } // all keys collide (bloch: a bad (but contract-satisfying!) hashcode
+    }
 
     @Override
     public String toString() {
@@ -25,9 +35,7 @@ public final class VHashMapTests {
     }
   }
 
-  // allows us to vary the low 10 hash bits: low5 for level‑0, next5 for level‑1
-  // for example, see collision03 test (asserEquals) -- next5 basically telegraphs
-  // which slot of the bucket array we expect to find a given instance of the obj below
+  // Control the first two levels of the trie independently.
   record Key(int low5, int next5) {
     @Override
     public int hashCode() {
@@ -116,20 +124,16 @@ public final class VHashMapTests {
   void collision02() {
     var m = VHashMap.<Key, Integer>empty();
 
-    // same low‑5 bits = 7, different higher bits (all zeros here)
-    m = m.insert(new Key(7, 0), 1); // collision size 1
-    m = m.insert(new Key(7, 0), 1); // overwrite (k, v), still size 1
-    m = m.insert(new Key(7, 0), 2); // overwrite (k, v) again; still size 1
-
-    m = m.insert(new Key(7, 1), 3); // after this: collision size 2
-    m = m.insert(new Key(7, 2), 4); // after this: collision size 3
-
-    /* This insert makes size == maxCollisions (=4) so the node should
-    burst into a fresh Entries node at depth‑1. */
+    m = m.insert(new Key(7, 0), 1);
+    m = m.insert(new Key(7, 0), 1);
+    m = m.insert(new Key(7, 0), 2);
+    m = m.insert(new Key(7, 1), 3);
+    m = m.insert(new Key(7, 2), 4);
     m = m.insert(new Key(7, 3), 5);
 
-    // all lookups must succeed after the burst
+    Assertions.assertEquals(Maybe.of(2), m.lookup(new Key(7, 0)));
     Assertions.assertEquals(Maybe.of(3), m.lookup(new Key(7, 1)));
+    Assertions.assertEquals(Maybe.of(4), m.lookup(new Key(7, 2)));
     Assertions.assertEquals(Maybe.of(5), m.lookup(new Key(7, 3)));
     Assertions.assertEquals(4, m.size()); // 4 distinct keys
   }
@@ -138,22 +142,15 @@ public final class VHashMapTests {
   void collision03() {
     var m = VHashMap.<Key, Integer>empty();
 
-    // fill first collision bucket and burst as above
-    m = m.insert(new Key(31, 0), 100); // low5 = 31
+    // Slot 31 sets the sign bit of the bitmap.
+    m = m.insert(new Key(31, 0), 100);
     m = m.insert(new Key(31, 1), 101);
     m = m.insert(new Key(31, 2), 102);
-    m = m.insert(new Key(31, 3), 103); // triggers burst (max collisions per a single bucket)
-
-    // now insert another key that shares the same low‑5 bits
-    // but different next‑5 bits; it should occupy a different
-    // slot in the new (deeper) Entries bucket array, NOT be appended to the collision array
+    m = m.insert(new Key(31, 3), 103);
     m = m.insert(new Key(31, 17), 200);
 
-    // so second assertEquals below asserts that key with low31, next5: 17 will occupy slot 17 in
-    // the
-    // level one (burst) table
-    Assertions.assertEquals(Maybe.of(103), m.lookup(new Key(31, 3))); // slot 3
-    Assertions.assertEquals(Maybe.of(200), m.lookup(new Key(31, 17))); // slot 17
+    Assertions.assertEquals(Maybe.of(103), m.lookup(new Key(31, 3)));
+    Assertions.assertEquals(Maybe.of(200), m.lookup(new Key(31, 17)));
     Assertions.assertEquals(5, m.size());
   }
 
@@ -250,7 +247,8 @@ public final class VHashMapTests {
             },
             new StringBuilder());
 
-    Assertions.assertEquals("abc", folded.toString());
+    Assertions.assertEquals(m.toList().map(Pair::first).mkString(""), folded.toString());
+    Assertions.assertEquals(3, folded.length());
     Assertions.assertEquals(3, m.size());
   }
 
@@ -342,12 +340,13 @@ public final class VHashMapTests {
   }
 
   @Test
-  public void filter06() {
-    var m = VHashMap.<String, String>empty().insert("nonnull", "x").insert("isnull", null);
-
-    var res = m.filterFor((_, v) -> v != null);
-    var expected = VHashMap.<String, String>empty().insert("nonnull", "x");
-    Assertions.assertEquals(expected, res);
+  public void nullValuesCannotMakeContainsDisagreeWithLookup() {
+    var m = VHashMap.singleton("key", "value");
+    Assertions.assertThrows(NullPointerException.class, () -> m.insert("missing", null));
+    Assertions.assertThrows(NullPointerException.class, () -> m.insert("key", null));
+    Assertions.assertThrows(NullPointerException.class, () -> m.map(_ -> null));
+    Assertions.assertEquals(Maybe.of("value"), m.lookup("key"));
+    Assertions.assertFalse(m.contains("missing"));
   }
 
   @Test
@@ -367,9 +366,7 @@ public final class VHashMapTests {
     var m = VHashMap.<String, Integer>empty().insert("x", 10).insert("y", 20).insert("z", 30);
     var sorted = m.toList().sortBy(Comparator.comparing(Pair::first));
 
-    Assertions.assertEquals(3, sorted.length());
-    // Assertions.assertEquals("x", sorted.get(0).first());
-    // Assertions.assertEquals(10, sorted.get(0).second());
+    Assertions.assertEquals(VList.of(Pair.of("x", 10), Pair.of("y", 20), Pair.of("z", 30)), sorted);
   }
 
   @Test
@@ -455,8 +452,7 @@ public final class VHashMapTests {
         VHashMap.<BadHash, Integer>empty()
             .insert(a, 1)
             .insert(b, 2)
-            .insert(c, 3); // all three keys collide,
-    // but below burst threshold
+            .insert(c, 3);
 
     var st = m.stats();
 
@@ -484,6 +480,7 @@ public final class VHashMapTests {
     var a = VHashMap.singleton("k", 1);
     var b = VHashMap.singleton("k", 2);
     Assertions.assertNotEquals(a, b);
+    Assertions.assertNotEquals(a, VHashMap.singleton("another", 1));
   }
 
   @Test
@@ -523,5 +520,160 @@ public final class VHashMapTests {
     var a = VHashMap.singleton("p", 5);
     var b = VHashMap.singleton("p", 6);
     Assertions.assertNotEquals(a.hashCode(), b.hashCode());
+  }
+
+  // Flix 0.80.0 TestMap cases adapted to hash order and right-biased union.
+  @ParameterizedTest
+  @ValueSource(ints = {0, 1, 2, 3, 4, 5})
+  void sizeMembershipAndProjections(int n) {
+    var keys = VList.range(1, n + 1);
+    var values = keys.map(x -> 2 * x);
+    var m = VHashMap.from(keys.zip(values));
+    Assertions.assertEquals(n, m.size());
+    Assertions.assertEquals(n == 0, m.isEmpty());
+    Assertions.assertEquals(VHashSet.from(keys), m.keySet());
+    Assertions.assertEquals(values, VList.sort(m.values()));
+    Assertions.assertEquals(m.toList().map(Pair::second), m.values());
+    Assertions.assertEquals(VList.from(m.iterator()), m.toList());
+    for (int i = 1; i <= n; i++) {
+      Assertions.assertTrue(m.contains(i));
+      Assertions.assertEquals(Maybe.of(2 * i), m.lookup(i));
+      Assertions.assertEquals(2 * i, m.lookupOrElse(i, -1));
+      Assertions.assertEquals(Maybe.of(Pair.of(i, 2 * i)), m.lookupMapEntry(i));
+    }
+    for (var missing : List.of(0, n + 1)) {
+      Assertions.assertFalse(m.contains(missing));
+      Assertions.assertEquals(Maybe.none(), m.lookup(missing));
+      Assertions.assertEquals(-1, m.lookupOrElse(missing, -1));
+      Assertions.assertEquals(Maybe.none(), m.lookupMapEntry(missing));
+    }
+  }
+
+  @Test
+  void valuesIncludeDuplicatesAndTheMapIsASnapshot() {
+    var source = new HashMap<>(Map.of(1, -11, 2, 4, 3, -5, 4, 7, 5, -5));
+    var m = VHashMap.from(source);
+    source.clear();
+    Assertions.assertEquals(VList.of(-11, -5, -5, 4, 7), VList.sort(m.values()));
+    Assertions.assertEquals(5, m.keySet().size());
+  }
+
+  static Stream<Arguments> insertions() {
+    return Stream.of(
+        arguments(Map.of(), 1, 3, Map.of(1, 3)),
+        arguments(Map.of(1, 4), 1, 3, Map.of(1, 7)),
+        arguments(Map.of(1, 4), 2, 3, Map.of(1, 4, 2, 3)),
+        arguments(Map.of(1, 4, 5, -2), 1, 1, Map.of(1, 5, 5, -2)),
+        arguments(Map.of(1, 4, 5, -2), 5, 1, Map.of(1, 4, 5, -1)),
+        arguments(Map.of(1, 4, 5, -2), 4, -2, Map.of(1, 4, 5, -2, 4, -2)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("insertions")
+  void insertWithAddition(
+      Map<Integer, Integer> before, int key, int value, Map<Integer, Integer> after) {
+    var m = VHashMap.from(before);
+    Assertions.assertEquals(VHashMap.from(after), m.merge(key, value, Integer::sum));
+    var replaced = new HashMap<>(before);
+    replaced.put(key, value);
+    Assertions.assertEquals(VHashMap.from(replaced), m.insert(key, value));
+    Assertions.assertEquals(VHashMap.from(before), m);
+  }
+
+  @Test
+  void mergeInsertsMissingKeysAndCombinesOldBeforeNew() {
+    var first = VHashMap.<String, String>empty().merge("x", "old", (_, _) -> Assertions.fail());
+    var second = first.merge("x", "new", String::concat);
+    Assertions.assertEquals("oldnew", second.lookupUnsafe("x"));
+    Assertions.assertEquals("old", first.lookupUnsafe("x"));
+    Assertions.assertThrows(NullPointerException.class, () -> first.merge("x", null, String::concat));
+    Assertions.assertThrows(NullPointerException.class, () -> first.merge("x", "v", (_, _) -> null));
+    Assertions.assertThrows(NullPointerException.class, () -> first.update("x", _ -> null));
+  }
+
+  @Test
+  void countFrequencies() {
+    var counts = VList.of("a", "b", "a", "c", "a", "b")
+        .foldLeft(VHashMap.<String, Integer>empty(), (m, x) -> m.merge(x, 1, Integer::sum));
+    Assertions.assertEquals(VHashMap.from(Map.of("a", 3, "b", 2, "c", 1)), counts);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"3, 6", "4, 4", "-14, -14", "-13, -26", "-2, -2", "-1, -2"})
+  void updateOnlyOddValues(int value, int expected) {
+    var m = VHashMap.of(Pair.of(1, value), Pair.of(5, 99));
+    var updated = m.update(1, x -> {
+      if (x % 2 != 0) {
+        return 2 * x;
+      }
+      return x;
+    });
+    Assertions.assertEquals(VHashMap.from(Map.of(1, expected, 5, 99)), updated);
+    Assertions.assertSame(m, m.update(4, _ -> Assertions.fail()));
+    Assertions.assertEquals(value, m.lookupUnsafe(1));
+    Assertions.assertSame(VHashMap.empty(), VHashMap.empty().update(1, _ -> Assertions.fail()));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {1, 2, 6, 8})
+  void removeFromEachPrefix(int key) {
+    var entries = VList.of(Pair.of(2, 4), Pair.of(6, 1), Pair.of(8, 89));
+    for (int n = 0; n <= 3; n++) {
+      var prefix = entries.take(n);
+      var m = VHashMap.from(prefix);
+      var expected = VHashMap.from(prefix.filter(p -> p.first() != key));
+      Assertions.assertEquals(expected, m.remove(key));
+      Assertions.assertEquals(n, m.size());
+    }
+  }
+
+  static Stream<Arguments> filters() {
+    return Stream.of(
+        arguments(Map.of(), Map.of()),
+        arguments(Map.of(1, 1), Map.of(1, 1)),
+        arguments(Map.of(1, 3), Map.of()),
+        arguments(Map.of(1, 1, 2, 2), Map.of(1, 1, 2, 2)),
+        arguments(Map.of(1, 7, 2, 2), Map.of(2, 2)),
+        arguments(Map.of(1, 1, 2, 3), Map.of(1, 1)),
+        arguments(Map.of(1, -1, 2, -3), Map.of()));
+  }
+
+  @ParameterizedTest
+  @MethodSource("filters")
+  void filterWithKey(Map<Integer, Integer> input, Map<Integer, Integer> expected) {
+    var m = VHashMap.from(input);
+    Assertions.assertEquals(VHashMap.from(expected), m.filter(Integer::equals));
+    Assertions.assertEquals(m.filterFor(Integer::equals), m.filter(Integer::equals));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"0, 0, 0", "1, 2, 3", "2, 6, 10", "3, 12, 21"})
+  void foldsWithAndWithoutKeys(int n, int sum, int total) {
+    var m = VHashMap.from(VList.of(Pair.of(1, 2), Pair.of(3, 4), Pair.of(5, 6)).take(n));
+    Assertions.assertEquals(sum, m.foldLeft(0, (acc, _, v) -> acc + v));
+    Assertions.assertEquals(total, m.foldLeft(0, (acc, k, v) -> acc + k + v));
+    Assertions.assertEquals(total, m.foldLeft((acc, k, v) -> acc + k + v, 0));
+    Assertions.assertEquals(m.toList(), m.foldLeft(VList.<Pair<Integer, Integer>>empty(),
+        (acc, k, v) -> acc.prepend(Pair.of(k, v))).reverse());
+  }
+
+  @Test
+  void mapValuesKeepsKeysAndCanChangeTheValueType() {
+    var m = VHashMap.from(Map.of(2, -1, 5, 15, 11, -9, 8, 8));
+    Assertions.assertEquals(VHashMap.from(Map.of(2, -3, 5, 45, 11, -27, 8, 24)), m.mapValues(x -> 3 * x));
+    Assertions.assertEquals(m.map(Object::toString), m.mapValues(Object::toString));
+    Assertions.assertEquals(m.keySet(), m.mapValues(_ -> 0).keySet());
+    Assertions.assertTrue(VHashMap.empty().mapValues(_ -> Assertions.fail()).isEmpty());
+  }
+
+  @Test
+  void unionPrefersTheRightValueOnOverlap() {
+    var a = VHashMap.from(Map.of(2, 7, 11, 14, 9, 8, 15, 22));
+    var b = VHashMap.from(Map.of(15, 21, 1, 2, 2, 8, 44, 33));
+    Assertions.assertEquals(a, a.union(VHashMap.empty()));
+    Assertions.assertEquals(a, VHashMap.<Integer, Integer>empty().union(a));
+    Assertions.assertEquals(a, a.union(a));
+    Assertions.assertEquals(VHashMap.from(Map.of(2, 8, 11, 14, 9, 8, 15, 21, 1, 2, 44, 33)), a.union(b));
+    Assertions.assertEquals(VHashMap.from(Map.of(2, 7, 11, 14, 9, 8, 15, 22, 1, 2, 44, 33)), b.union(a));
   }
 }

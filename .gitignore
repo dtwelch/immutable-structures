@@ -4,6 +4,7 @@ Thumbs.db
 .idea/
 .vscode/
 *.iml
+*.tex
 
 .gradle/
 build/

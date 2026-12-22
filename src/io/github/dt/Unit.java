@@ -4,5 +4,10 @@ package io.github.dt;
 ///
 /// This is mainly useful as the internal value type for [VHashSet].
 public enum Unit {
-  Instance
+  Instance;
+
+  @Override
+  public String toString() {
+    return "()";
+  }
 }

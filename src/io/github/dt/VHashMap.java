@@ -1,639 +1,640 @@
 package io.github.dt;
 
-import java.lang.reflect.Array;
-import java.util.*;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
-import io.github.dt.VHashMap.Node.Collision;
 
-/// An immutable hash map based on a hash array mapped trie.
+/// O(1) expected for lookup, insertion and removal.
 ///
-/// This implementation is based in part on Lean 4's persistent hash map. Removal currently
-/// rebuilds the map, so it is `O(n)`.
+/// A persistent hash array mapped trie with non-null keys and values.
+/// Iteration follows the trie, with no guarantee of insertion or sorted order.
+/// Updates copy only the path to the affected key. As with any hash map,
+/// keys must have stable equality and hash codes. Keys with identical hashes
+/// share a bucket and require a linear scan within that bucket.
+///
+/// The original implementation was based on Lean 4's persistent hash map.
 public final class VHashMap<K, V> implements Iterable<Pair<K, V>> {
+  private static final int BITS = 5;
+  private static final int WIDTH = 1 << BITS;
+  private static final VHashMap<?, ?> Empty = new VHashMap<>(new Branch<>(0, nodes(0), 0));
 
-  private static final VHashMap<?, ?> Empty =
-      new VHashMap<>(new Node.Entries<>(mkEmptyEntriesArray()), 0);
+  private final Branch<K, V> root;
 
-  private final Node<K, V> root;
-  private final int size; // # of kv pairs
-
-  private VHashMap(Node<K, V> root, int size) {
+  private VHashMap(Branch<K, V> root) {
     this.root = root;
-    this.size = size;
   }
 
-  sealed interface MapEntry<A, B, C> {
-    /// a bucket holding exactly one key-value (k : A, v : B) pair
-    record Entry<A, B, C>(A key, B val) implements MapEntry<A, B, C> {}
+  private sealed interface Node<K, V> {
+    int size();
+  }
 
-    /// a bucket that references (points down) into a child node
-    record Ref<A, B, C>(C node) implements MapEntry<A, B, C> {}
-
-    /// the empty bucket
-    final class Null<A, B, C> implements MapEntry<A, B, C> {
-
-      static final MapEntry<?, ?, ?> Instance = new Null<>();
-
-      private Null() {}
+  private record Entry<K, V>(int hash, K key, V value) implements Node<K, V> {
+    @Override
+    public int size() {
+      return 1;
     }
   }
 
-  private static <A, B, C> MapEntry<A, B, C> entry(A key, B val) {
-    return new MapEntry.Entry<>(key, val);
-  }
-
-  private static <A, B, C> MapEntry<A, B, C> ref(C node) {
-    return new MapEntry.Ref<>(node);
-  }
-
-  @SuppressWarnings("unchecked")
-  private static <A, B, C> MapEntry<A, B, C> null_() {
-    return (MapEntry.Null<A, B, C>) MapEntry.Null.Instance;
-  }
-
-  sealed interface Node<A, B> {
-    record Entries<A, B>(MapEntry<A, B, Node<A, B>>[] es) implements Node<A, B> {
-      public Entries {
-        Objects.requireNonNull(es);
-      }
+  // Only keys with the same full 32-bit hash need a linear scan.
+  private record Collision<K, V>(Entry<K, V>[] entries) implements Node<K, V> {
+    @Override
+    public int size() {
+      return entries.length;
     }
 
-    record Collision<A, B>(A[] ks, B[] vs) implements Node<A, B> {
-      public Collision {
-        if (ks.length != vs.length) {
-          throw new IllegalArgumentException("arity mismatch");
+    int indexOf(Object key) {
+      for (int i = 0; i < entries.length; i++) {
+        if (key.equals(entries[i].key)) {
+          return i;
         }
       }
-    }
-
-    default boolean isEmpty() {
-      return switch (this) {
-        case Collision<A, B> _ -> false;
-        case Entries(var es) ->
-            Arrays.stream(es)
-                .allMatch(
-                    entry ->
-                        switch (entry) {
-                          case MapEntry.Entry(_, _) -> false;
-                          case MapEntry.Ref(var n) -> n.isEmpty();
-                          case MapEntry.Null<?, ?, ?> _ -> true;
-                        });
-      };
+      return -1;
     }
   }
 
-  private static <A, B> Node<A, B> entries(MapEntry<A, B, Node<A, B>>[] es) {
-    return new Node.Entries<>(es);
-  }
-
-  private static <A, B> Node<A, B> collision(A[] ks, B[] vs) {
-    return new Node.Collision<>(ks, vs);
-  }
-
-  private static final int shift = 5; // bits per level
-  private static final int branching = 1 << shift; // branching factor
-  private static final int maxDepth = 7;
-  private static final int maxCollisions = 4;
-
-  @SuppressWarnings("unchecked")
-  private static <A, B> MapEntry<A, B, Node<A, B>>[] mkEmptyEntriesArray() {
-    var result = (MapEntry<A, B, Node<A, B>>[]) Array.newInstance(MapEntry.class, branching);
-    Arrays.fill(result, null_());
-    return result;
-  }
-
-  /// O(branching-factor) = O(1) - returns true only if this map is empty.
-  public boolean isEmpty() {
-    return root.isEmpty();
-  }
-
-  private static <A, B> Node<A, B> mkEmptyEntries() {
-    return entries(mkEmptyEntriesArray());
-  }
-
-  private static int div2Shift(int i, int shiftAmt) {
-    return i >>> shiftAmt;
-  }
-
-  // mask off all low bits except the low 'shift' bits.
-  private static int mod2Shift(int i, int shiftAmt) {
-    return i & ((1 << shiftAmt) - 1);
-  }
-
-  /// O(n) - shallow‑clone src with `src[idx]` replaced by val (shallow to retain structural
-  /// sharing)
-  private static <T> T[] copyAndSet(T[] src, int idx, T val) {
-    var dst = src.clone();
-    dst[idx] = val;
-    return dst;
-  }
-
-  /// O(n) - return a new array one element longer, with val appended.
-  private static <T> T[] copyAndAppend(T[] src, T val) {
-    var n = src.length;
-    var dst = Arrays.copyOf(src, n + 1);
-    dst[n] = val;
-    return dst;
-  }
-
-  // note: IsCollisionNode inductive. captures same idea as
-  // the following runtime check: node instanceof Node.Collision<?, ?>
-
-  @SuppressWarnings("unchecked")
-  public static <A, B> VHashMap<A, B> empty() {
-    return (VHashMap<A, B>) Empty;
-  }
-
-  public static <K, V> VHashMap<K, V> singleton(K k1, V v1) {
-    return VHashMap.<K, V>empty().insert(k1, v1);
-  }
-
-  /// A map with two entries.
-  @SafeVarargs
-  public static <K, V> VHashMap<K, V> of(Pair<K, V>... kvs) {
-    var result = VHashMap.<K, V>empty();
-    for (var kv : kvs) {
-      result = result.insert(kv.first(), kv.second());
+  // Each level consumes five more hash bits. The bitmap marks occupied slots.
+  // Children are packed in slot order, so even a sparse branch is cheap to copy.
+  private record Branch<K, V>(int bitmap, Node<K, V>[] children, int size) implements Node<K, V> {
+    int index(int bit) {
+      return Integer.bitCount(bitmap & (bit - 1));
     }
-    return result;
-  }
 
-  /// Build a map from any [Iterable<Pair>]. Useful for streams or collections of tuples.
-  public static <K, V> VHashMap<K, V> from(Iterable<Pair<K, V>> entries) {
-    var m = VHashMap.<K, V>empty();
-    for (var e : entries) {
-      m = m.insert(e.first(), e.second());
+    Node<K, V> childAt(int bit, int index) {
+      if ((bitmap & bit) == 0) {
+        return null;
+      }
+      return children[index];
     }
-    return m;
-  }
 
-  /// O(n) - converts `mutMap` into an immutable hashmap.
-  public static <K, V> VHashMap<K, V> from(Map<K, V> mutMap) {
-    var m = VHashMap.<K, V>empty();
-    for (var kv : mutMap.entrySet()) {
-      m = m.insert(kv.getKey(), kv.getValue());
-    }
-    return m;
-  }
-
-  /// O(1*) - insert a `(k, v)` pair into a collision node; if `k` exists at position `i`, replace
-  /// `v` else append `(k, v)`.
-  private static <A, B> Node<A, B> insertAtCollisionNodeAux(Node<A, B> n, int i, A k, B v) {
-    return switch (n) {
-      // collision node is correct by construction -- throws exception if the
-      // size of keys and vals are different
-      case Node.Collision(var keys, var vals) -> {
-        if (i < keys.length) {
-          // check existing slot to see if we have a collision
-          var k_p = keys[i];
-          if (Objects.equals(k, k_p)) {
-            // found the colliding node
-            // so return a new collision node with the key and val arrays
-            // updated to reflect the new (k, v) that replaced the old (k, v)
-            yield collision(copyAndSet(keys, i, k), copyAndSet(vals, i, v));
-          } else {
-            yield insertAtCollisionNodeAux(n, i + 1, k, v);
-          }
-        } else {
-          yield collision(copyAndAppend(keys, k), copyAndAppend(vals, v));
-        }
+    // A lone leaf can move up a level. A branch must stay at its own hash offset.
+    Node<K, V> compact() {
+      if (size == 0) {
+        return null;
       }
-      case Node.Entries(_) -> throw new IllegalStateException();
-    };
-  }
-
-  // kickoff
-  private static <A, B> Node<A, B> insertAtCollisionNode(Node<A, B> n, A k, B v) {
-    return insertAtCollisionNodeAux(n, 0, k, v);
-  }
-
-  private static <A, B> int collisionNodeSize(Node<A, B> n) {
-    return switch (n) {
-      case Node.Collision(var keys, _) -> keys.length;
-      case Node.Entries(_) -> throw new IllegalStateException();
-    };
-  }
-
-  private static <A, B> Node<A, B> mkCollisionNode(A k1, B v1, A k2, B v2) {
-    var keys = Utils.arrayOf(k1, k2);
-    var vals = Utils.arrayOf(v1, v2);
-    return collision(keys, vals);
-  }
-
-  // returns the table after inserting and a boolean indicating whether it was
-  // a new addition (for global size tracking)
-  private static <A, B> Pair<Node<A, B>, Boolean> insertAux(
-      Node<A, B> n, int h, int depth, A k, B v) {
-    return switch (n) {
-      case Node.Collision(var keys, var vals) -> {
-        var newNode = insertAtCollisionNode(collision(keys, vals), k, v);
-        // was the key actually added to the table?
-        var wasAdded = newNode instanceof Collision<?, ?> c && c.ks().length > keys.length;
-
-        // keep collision while it's small -- or we're at maxDepth
-        // (the trie's depth is bounded)
-        if (depth >= maxDepth || collisionNodeSize(newNode) < maxCollisions) {
-          yield Pair.of(newNode, wasAdded);
-        }
-        // okay, we have 4 collisions stacked, time to create a new 32slot bucket array
-        // (so burst: redistribute into a new Entries node one level down)
-        Node<A, B> entries = mkEmptyEntries();
-        var grew = wasAdded;
-
-        switch (newNode) {
-          case Node.Collision(var keys1, var vals1) -> {
-            for (int i = 0; i < keys1.length; i++) {
-              var k0 = keys1[i];
-              var v0 = vals1[i];
-              // lean: let h := hash k |>.toUSize
-              //       let h := div2Shift h (shift * (depth - 1)) */
-              int h0 = k0.hashCode();
-              int sh = div2Shift(h0, shift * (depth - 1));
-              var pr = insertAux(entries, sh, depth, k0, v0);
-              entries = pr.first();
-              grew |= pr.second();
-            }
-            yield Pair.of(entries, grew);
-          }
-          default -> throw new IllegalStateException("should be collision node...");
-        }
+      if (children.length == 1 && !(children[0] instanceof Branch)) {
+        return children[0];
       }
-      case Node.Entries(var entries) -> {
-        var j = mod2Shift(h, shift);
-
-        Pair<VHashMap.MapEntry<A, B, Node<A, B>>, Boolean> inner =
-            switch (entries[j]) {
-              case MapEntry.Null<?, ?, ?> _ -> Pair.of(entry(k, v), true);
-              case MapEntry.Ref(var node) ->
-                  insertAux(node, div2Shift(h, shift), depth + 1, k, v).mapFirst(n2 -> ref(n2));
-              case MapEntry.Entry(var k1, var v1) -> {
-                if (Objects.equals(k, k1)) {
-                  yield Pair.of(entry(k, v), false); // overwrite
-                } else {
-                  yield Pair.of(ref(mkCollisionNode(k1, v1, k, v)), true);
-                }
-              }
-            };
-        var es2 = copyAndSet(entries, j, inner.first());
-        yield Pair.of(entries(es2), inner.second());
-      }
-    };
-  }
-
-  /// O(1) average case - inserts a new `(k, v)` pair into this hashmap.
-  ///
-  /// Keys are expected to be non-null.
-  public VHashMap<K, V> insert(K k, V v) {
-    var updatedRoot = insertAux(root, k.hashCode(), 1, k, v);
-    var isNodeAdded = updatedRoot.second();
-    var updatedSize = isNodeAdded ? size + 1 : size;
-    return new VHashMap<>(updatedRoot.first(), updatedSize);
-  }
-
-  /// O(n) - returns the union of this map and `other`, preferring values from `other` on key
-  /// collisions.
-  public VHashMap<K, V> union(VHashMap<K, V> other) {
-    var result = this;
-    for (var kv : other) {
-      result = result.insert(kv.first(), kv.second());
-    }
-    return result;
-  }
-
-  private static <A, B> Maybe<B> findAtAux(A[] keys, B[] vals, int i, A k) {
-    if (i < keys.length) {
-      var k1 = keys[i];
-      if (Objects.equals(k, k1)) {
-        return Maybe.of(vals[i]);
-      } else {
-        return findAtAux(keys, vals, i + 1, k);
-      }
-    }
-    return Maybe.none();
-  }
-
-  private static <A, B> Maybe<B> findAux(Node<A, B> n, int h, A k) {
-    return switch (n) {
-      case Node.Entries(var entries) -> {
-        var j = mod2Shift(h, shift);
-        yield switch (entries[j]) {
-          case MapEntry.Null<?, ?, ?> _ -> Maybe.none();
-          case MapEntry.Ref(var node) -> findAux(node, div2Shift(h, shift), k);
-          case MapEntry.Entry(var k2, var v) when (Objects.equals(k, k2)) -> Maybe.of(v);
-          case MapEntry.Entry(_, _) -> Maybe.none();
-        };
-      }
-      case Node.Collision(var keys, var vals) -> findAtAux(keys, vals, 0, k);
-    };
-  }
-
-  /// O(1) average case - returns the value associated with key `k`.
-  public Maybe<V> lookup(K k) {
-    return findAux(root, k.hashCode(), k);
-  }
-
-  /// O(1) average case - returns the value associated with key `k`;
-  ///
-  ///  Requires `k` to exist in this map's key set.
-  ///
-  /// @throws IllegalArgumentException if `k` is not present.
-  public V lookupUnsafe(K k) {
-    return switch (this.lookup(k)) {
-      case Maybe.Some(var b) -> b;
-      default -> throw new IllegalArgumentException();
-    };
-  }
-
-  /// O(1) average case - returns the value associated with key `k` or `defaultVal` if the key `k`
-  /// is not present.
-  public V lookupOrElse(K k, V defaultVal) {
-    return switch (findAux(root, k.hashCode(), k)) {
-      case Maybe.Some(var x) -> x;
-      case Maybe.None<?> _ -> defaultVal;
-    };
-  }
-
-  private static <A, B> Maybe<Pair<A, B>> findMapEntryAtAux(A[] keys, B[] vals, int i, A k) {
-    if (i < keys.length) {
-      var k1 = keys[i];
-      if (Objects.equals(k, k1)) {
-        return Maybe.of(Pair.of(k1, vals[i]));
-      } else {
-        return findMapEntryAtAux(keys, vals, i + 1, k);
-      }
-    }
-    return Maybe.none();
-  }
-
-  private static <A, B> Maybe<Pair<A, B>> findMapEntryAux(Node<A, B> n, int h, A k) {
-    return switch (n) {
-      case Node.Entries(var entries) -> {
-        var j = mod2Shift(h, shift);
-        yield switch (entries[j]) {
-          case MapEntry.Null<?, ?, ?> _ -> Maybe.none();
-          case MapEntry.Ref(var node) -> findMapEntryAux(node, div2Shift(h, shift), k);
-          case MapEntry.Entry(var k1, var v) when (Objects.equals(k, k1)) ->
-              Maybe.of(Pair.of(k1, v));
-          case MapEntry.Entry(_, _) -> Maybe.none();
-        };
-      }
-      case Node.Collision(var keys, var vals) -> findMapEntryAtAux(keys, vals, 0, k);
-    };
-  }
-
-  /// O(1) average case - returns the key-value pair for `k` in this map; nothing otherwise.
-  public Maybe<Pair<K, V>> lookupMapEntry(K k) {
-    return findMapEntryAux(root, k.hashCode(), k);
-  }
-
-  private static <A, B> boolean containsAtAux(A[] keys, B[] vals, int i, A k) {
-    if (i < keys.length) {
-      var k1 = keys[i];
-      if (Objects.equals(k, k1)) {
-        return true;
-      } else {
-        return containsAtAux(keys, vals, i + 1, k);
-      }
-    }
-    return false;
-  }
-
-  private static <A, B> boolean containsAux(Node<A, B> n, int h, A k) {
-    return switch (n) {
-      case Node.Entries(var entries) -> {
-        var j = mod2Shift(h, shift);
-        yield switch (entries[j]) {
-          case MapEntry.Null<?, ?, ?> _ -> false;
-          case MapEntry.Ref(var node) -> containsAux(node, div2Shift(h, shift), k);
-          case MapEntry.Entry(var k1, _) -> Objects.equals(k, k1);
-        };
-      }
-      case Node.Collision(var keys, var vals) -> containsAtAux(keys, vals, 0, k);
-    };
-  }
-
-  /// O(1) average case - returns true only if `k` exists the keyset of this map.
-  public boolean contains(K k) {
-    return containsAux(root, k.hashCode(), k);
-  }
-
-  /// O(n) - returns a copy of this map without the binding for `k`.
-  public VHashMap<K, V> remove(K k) {
-    if (!contains(k)) {
       return this;
     }
 
-    var result = VHashMap.<K, V>empty();
-    for (var kv : this) {
-      if (!Objects.equals(k, kv.first())) {
-        result = result.insert(kv.first(), kv.second());
+    Branch<K, V> replace(int bit, int index, Node<K, V> before, Node<K, V> after) {
+      if (before == after) {
+        return this;
       }
+      if (after == null) {
+        return new Branch<>(bitmap ^ bit, without(children, index), size - before.size());
+      }
+      if (before == null) {
+        Node<K, V>[] copy = nodes(children.length + 1);
+        System.arraycopy(children, 0, copy, 0, index);
+        copy[index] = after;
+        System.arraycopy(children, index, copy, index + 1, children.length - index);
+        return new Branch<>(bitmap | bit, copy, size + after.size());
+      }
+      var copy = children.clone();
+      copy[index] = after;
+      return new Branch<>(bitmap, copy, size - before.size() + after.size());
     }
-    return result;
   }
 
-  private static <A, B, U> U foldLeftAux(Function3<U, A, B, U> f, U acc, Node<A, B> n) {
-    return switch (n) {
-      case Node.Collision(var keys, var vals) -> {
-        for (int i = 0; i < keys.length; i++) {
-          var k = keys[i];
-          var v = vals[i];
-          acc = f.apply(acc, k, v);
-        }
-        yield acc;
-      }
-      case Node.Entries(var entries) -> {
-        var res = acc;
-        for (var entry : entries) {
-          res =
-              switch (entry) {
-                case MapEntry.Null<?, ?, ?> _ -> res;
-                case MapEntry.Entry(var k, var v) -> f.apply(res, k, v);
-                case MapEntry.Ref(var node) -> foldLeftAux(f, res, node);
-              };
-        }
-        yield res;
-      }
-    };
+  @SuppressWarnings("unchecked")
+  private static <K, V> Node<K, V>[] nodes(int n) {
+    return (Node<K, V>[]) new Node<?, ?>[n];
   }
 
-  /// O(1) - returns the number of key value pairs in this hashmap.
+  private static <T> T[] without(T[] items, int index) {
+    var copy = Arrays.copyOf(items, items.length - 1);
+    System.arraycopy(items, index + 1, copy, index, copy.length - index);
+    return copy;
+  }
+
+  private static int slot(int hash, int shift) {
+    return (hash >>> shift) & (WIDTH - 1);
+  }
+
+  // The hashes differ, so at most seven levels are needed to separate the leaves.
+  private static <K, V> Branch<K, V> split(
+      int shift, Node<K, V> left, int leftHash, Entry<K, V> right) {
+    int a = slot(leftHash, shift);
+    int b = slot(right.hash, shift);
+    int bitmap = (1 << a) | (1 << b);
+    Node<K, V>[] children = nodes(Integer.bitCount(bitmap));
+    if (a == b) {
+      children[0] = split(shift + BITS, left, leftHash, right);
+    } else if (a < b) {
+      children[0] = left;
+      children[1] = right;
+    } else {
+      children[0] = right;
+      children[1] = left;
+    }
+    return new Branch<>(bitmap, children, left.size() + 1);
+  }
+
+  // All single-key edits take one path. Internally a null missing value means
+  // "leave absent", and a null replacement means "remove". Public callbacks
+  // must return non-null values.
+  private record Edit<K, V>(K key, int hash, V missing, Function<V, V> replace) {
+    static <K, V> Edit<K, V> insert(K key, V value) {
+      Objects.requireNonNull(value);
+      return new Edit<>(key, key.hashCode(), value, _ -> value);
+    }
+
+    Branch<K, V> apply(Branch<K, V> branch, int shift) {
+      int bit = 1 << slot(hash, shift);
+      int i = branch.index(bit);
+      var old = branch.childAt(bit, i);
+      return branch.replace(bit, i, old, applyToChild(old, shift + BITS));
+    }
+
+    Node<K, V> applyToChild(Node<K, V> old, int shift) {
+      return switch (old) {
+        case null -> {
+          if (missing == null) {
+            yield null;
+          }
+          yield new Entry<>(hash, key, missing);
+        }
+        case Branch<K, V> child -> apply(child, shift).compact();
+        case Entry<K, V> e -> {
+          if (hash == e.hash && key.equals(e.key)) {
+            yield update(e);
+          }
+          if (missing == null) {
+            yield e;
+          }
+          var added = new Entry<>(hash, key, missing);
+          if (hash == e.hash) {
+            yield new Collision<>(Utils.arrayOf(e, added));
+          }
+          yield split(shift, e, e.hash, added);
+        }
+        case Collision<K, V> c -> updateCollision(c, shift);
+      };
+    }
+
+    private Entry<K, V> update(Entry<K, V> old) {
+      var value = replace.apply(old.value);
+      if (value == null) {
+        return null;
+      }
+      if (key == old.key && value == old.value) {
+        return old;
+      }
+      return new Entry<>(hash, key, value);
+    }
+
+    private Node<K, V> updateCollision(Collision<K, V> c, int shift) {
+      var es = c.entries;
+      int oldHash = es[0].hash;
+      if (oldHash != hash) {
+        if (missing == null) {
+          return c;
+        }
+        return split(shift, c, oldHash, new Entry<>(hash, key, missing));
+      }
+      int i = c.indexOf(key);
+      if (i < 0) {
+        if (missing == null) {
+          return c;
+        }
+        var copy = Arrays.copyOf(es, es.length + 1);
+        copy[es.length] = new Entry<>(hash, key, missing);
+        return new Collision<>(copy);
+      }
+      var replacement = update(es[i]);
+      if (replacement == es[i]) {
+        return c;
+      }
+      if (replacement == null) {
+        if (es.length == 2) {
+          return es[1 - i];
+        }
+        return new Collision<>(without(es, i));
+      }
+      var copy = es.clone();
+      copy[i] = replacement;
+      return new Collision<>(copy);
+    }
+  }
+
+  /// O(1) - returns the empty map.
+  @SuppressWarnings("unchecked")
+  public static <K, V> VHashMap<K, V> empty() {
+    return (VHashMap<K, V>) Empty;
+  }
+
+  /// O(1) - returns a map with the single binding from `key` to `value`.
+  public static <K, V> VHashMap<K, V> singleton(K key, V value) {
+    return VHashMap.<K, V>empty().insert(key, value);
+  }
+
+  // Bulk construction fills the 32 root slots locally and packs them just once.
+  // Only the builder mutates slots. Published roots always have their own array.
+  static final class Builder<K, V> {
+    private final Node<K, V>[] slots = nodes(WIDTH);
+    private int bitmap;
+
+    void put(K key, V value) {
+      var edit = Edit.insert(key, value);
+      int i = slot(edit.hash, 0);
+      slots[i] = edit.applyToChild(slots[i], BITS);
+      bitmap |= 1 << i;
+    }
+
+    VHashMap<K, V> build() {
+      if (bitmap == 0) {
+        return empty();
+      }
+      Node<K, V>[] packed = nodes(Integer.bitCount(bitmap));
+      int size = 0;
+      int j = 0;
+      for (var child : slots) {
+        if (child != null) {
+          packed[j++] = child;
+          size += child.size();
+        }
+      }
+      return new VHashMap<>(new Branch<>(bitmap, packed, size));
+    }
+  }
+
+  /// O(n) expected - builds a map from pairs. For repeated keys the last value wins.
+  @SafeVarargs
+  public static <K, V> VHashMap<K, V> of(Pair<K, V>... entries) {
+    var result = new Builder<K, V>();
+    for (var entry : entries) {
+      result.put(entry.first(), entry.second());
+    }
+    return result.build();
+  }
+
+  /// O(n) expected - builds a map from pairs. For repeated keys the last value wins.
+  /// Returns a [VHashMap] unchanged in O(1).
+  public static <K, V> VHashMap<K, V> from(Iterable<Pair<K, V>> entries) {
+    if (entries instanceof VHashMap<K, V> map) {
+      return map;
+    }
+    var result = new Builder<K, V>();
+    for (var entry : entries) {
+      result.put(entry.first(), entry.second());
+    }
+    return result.build();
+  }
+
+  /// O(n) expected - copies the bindings of `map`.
+  public static <K, V> VHashMap<K, V> from(Map<K, V> map) {
+    var result = new Builder<K, V>();
+    for (var entry : map.entrySet()) {
+      result.put(entry.getKey(), entry.getValue());
+    }
+    return result.build();
+  }
+
+  /// O(1) - returns the number of bindings.
   public int size() {
-    return this.size;
+    return root.size;
   }
 
-  /// O(n) - left folds the entries of this map via the provided function `f`.
-  public <U> U foldLeft(Function3<U, K, V, U> f, U neutral) {
-    return foldLeftAux(f, neutral, this.root);
+  /// O(1) - returns true if this map has no bindings.
+  public boolean isEmpty() {
+    return size() == 0;
   }
 
-  private static <A, B, U> Node<A, U> mapAux(Function<B, U> f, Node<A, B> n) {
-    return switch (n) {
-      case Node.Collision(var keys, var vals) -> {
-        U[] valsMapped =
-            Arrays.stream(vals)
-                .map(f)
-                .toArray(len -> Utils.newArrayLike(vals, len));
-        yield collision(keys, valsMapped);
+  private VHashMap<K, V> withRoot(Branch<K, V> updated) {
+    if (updated == root) {
+      return this;
+    }
+    if (updated.size == 0) {
+      return empty();
+    }
+    return new VHashMap<>(updated);
+  }
+
+  private VHashMap<K, V> edit(K key, V missing, Function<V, V> replace) {
+    return withRoot(new Edit<>(key, key.hashCode(), missing, replace).apply(root, 0));
+  }
+
+  /// O(1) expected - inserts a binding or replaces the value for an existing key.
+  public VHashMap<K, V> insert(K key, V value) {
+    return withRoot(Edit.insert(key, value).apply(root, 0));
+  }
+
+  /// O(1) expected - inserts the supplied value if absent. Otherwise combines
+  /// the old and supplied values, in that order, e.g. `counts.merge(x, 1, Integer::sum)`.
+  public VHashMap<K, V> merge(K key, V value, BiFunction<? super V, ? super V, ? extends V> f) {
+    Objects.requireNonNull(value);
+    Objects.requireNonNull(f);
+    return edit(key, value, old -> Objects.requireNonNull(f.apply(old, value)));
+  }
+
+  /// O(1) expected - replaces an existing value with `f(value)`. Skips absent keys.
+  public VHashMap<K, V> update(K key, Function<? super V, ? extends V> f) {
+    Objects.requireNonNull(f);
+    return edit(key, null, old -> Objects.requireNonNull(f.apply(old)));
+  }
+
+  /// O(1) expected - removes a key, returning this map if the key is absent.
+  public VHashMap<K, V> remove(K key) {
+    return edit(key, null, _ -> null);
+  }
+
+  /// O(other.size()) expected - adds the bindings in `other`.
+  /// For duplicate keys the value in `other` wins.
+  public VHashMap<K, V> union(VHashMap<K, V> other) {
+    Objects.requireNonNull(other);
+    if (isEmpty() || other == this) {
+      return other;
+    }
+    return other.foldLeft(this, VHashMap::insert);
+  }
+
+  private Entry<K, V> findEntry(Object key) {
+    int hash = key.hashCode();
+    var branch = root;
+    for (int shift = 0; ; shift += BITS) {
+      int index = slot(hash, shift);
+      // A full branch already has a child at every slot.
+      if (branch.bitmap != -1) {
+        int bit = 1 << index;
+        if ((branch.bitmap & bit) == 0) {
+          return null;
+        }
+        index = branch.index(bit);
       }
-      case Node.Entries(var vals) -> {
-        MapEntry<A, U, Node<A, U>>[] valsMapped =
-            Arrays.stream(vals)
-                .map(
-                    e ->
-                        switch (e) {
-                          case MapEntry.Null<?, ?, ?> _ -> null_();
-                          case MapEntry.Entry(var k, var v) -> entry(k, f.apply(v));
-                          case MapEntry.Ref(var child) -> ref(mapAux(f, child));
-                        })
-                .toArray(len -> Utils.newArrayLike(vals, len));
-        yield entries(valsMapped);
+      switch (branch.children[index]) {
+        case Branch<K, V> child -> branch = child;
+        case Entry<K, V> e -> {
+          if (hash == e.hash && key.equals(e.key)) {
+            return e;
+          }
+          return null;
+        }
+        case Collision<K, V> c -> {
+          if (hash != c.entries[0].hash) {
+            return null;
+          }
+          int i = c.indexOf(key);
+          if (i < 0) {
+            return null;
+          }
+          return c.entries[i];
+        }
       }
+    }
+  }
+
+  /// O(1) expected - returns the stored value or None.
+  public Maybe<V> lookup(K key) {
+    var e = findEntry(key);
+    if (e == null) {
+      return Maybe.none();
+    }
+    return Maybe.of(e.value);
+  }
+
+  /// O(1) expected - returns the stored value.
+  ///
+  /// @throws IllegalArgumentException if the key is absent.
+  public V lookupUnsafe(K key) {
+    var e = findEntry(key);
+    if (e == null) {
+      throw new IllegalArgumentException("key not found");
+    }
+    return e.value;
+  }
+
+  /// O(1) expected - returns the stored value, or `defaultVal` if the key is absent.
+  public V lookupOrElse(K key, V defaultVal) {
+    var e = findEntry(key);
+    if (e == null) {
+      return defaultVal;
+    }
+    return e.value;
+  }
+
+  /// O(1) expected - returns the stored key and value for an equal key, or None.
+  public Maybe<Pair<K, V>> lookupMapEntry(K key) {
+    var e = findEntry(key);
+    if (e == null) {
+      return Maybe.none();
+    }
+    return Maybe.of(Pair.of(e.key, e.value));
+  }
+
+  /// O(1) expected - returns true if this map contains a binding for `key`.
+  public boolean contains(K key) {
+    return findEntry(key) != null;
+  }
+
+  /// O(n) - calls `f(accumulator, key, value)` in iteration order.
+  public <U> U foldLeft(U initial, Function3<U, K, V, U> f) {
+    return fold(root, initial, f);
+  }
+
+  /// O(n) - folds in iteration order, with the function first.
+  public <U> U foldLeft(Function3<U, K, V, U> f, U initial) {
+    return foldLeft(initial, f);
+  }
+
+  private static <K, V, U> U fold(Node<K, V> node, U acc, Function3<U, K, V, U> f) {
+    switch (node) {
+      case Entry<K, V> e -> acc = f.apply(acc, e.key, e.value);
+      case Branch<K, V> branch -> {
+        for (var child : branch.children) {
+          acc = fold(child, acc, f);
+        }
+      }
+      case Collision<K, V> c -> {
+        for (var e : c.entries) {
+          acc = f.apply(acc, e.key, e.value);
+        }
+      }
+    }
+    return acc;
+  }
+
+  /// O(n) - transforms each value without rehashing the keys.
+  public <U> VHashMap<K, U> mapValues(Function<? super V, ? extends U> f) {
+    if (isEmpty()) {
+      return empty();
+    }
+    return new VHashMap<>(mapBranch(root, f));
+  }
+
+  /// O(n) - same as [#mapValues(Function)].
+  public <U> VHashMap<K, U> map(Function<V, U> f) {
+    return mapValues(f);
+  }
+
+  private static <K, V, U> Branch<K, U> mapBranch(
+      Branch<K, V> branch, Function<? super V, ? extends U> f) {
+    Node<K, U>[] mapped = nodes(branch.children.length);
+    for (int i = 0; i < mapped.length; i++) {
+      mapped[i] = switch (branch.children[i]) {
+        case Entry<K, V> e -> new Entry<>(e.hash, e.key, Objects.requireNonNull(f.apply(e.value)));
+        case Branch<K, V> child -> mapBranch(child, f);
+        case Collision<K, V> c -> {
+          Entry<K, U>[] entries = Utils.newArrayLike(c.entries, c.size());
+          for (int j = 0; j < entries.length; j++) {
+            var e = c.entries[j];
+            entries[j] = new Entry<>(e.hash, e.key, Objects.requireNonNull(f.apply(e.value)));
+          }
+          yield new Collision<>(entries);
+        }
+      };
+    }
+    return new Branch<>(branch.bitmap, mapped, branch.size);
+  }
+
+  /// O(n) - keeps matching bindings and shares unchanged branches.
+  public VHashMap<K, V> filter(BiPredicate<? super K, ? super V> p) {
+    return withRoot(filterBranch(root, p));
+  }
+
+  /// O(n) - same as [#filter(BiPredicate)].
+  public VHashMap<K, V> filterFor(BiPredicate<K, V> p) {
+    return filter(p);
+  }
+
+  private static <K, V> Branch<K, V> filterBranch(
+      Branch<K, V> branch, BiPredicate<? super K, ? super V> p) {
+    var children = branch.children;
+    int bitmap = branch.bitmap;
+    int remaining = bitmap;
+    int count = 0;
+    int size = 0;
+    for (var child : branch.children) {
+      int bit = Integer.lowestOneBit(remaining);
+      remaining ^= bit;
+      var kept = switch (child) {
+        case Entry<K, V> e when p.test(e.key, e.value) -> e;
+        case Entry<K, V> _ -> null;
+        case Branch<K, V> b -> filterBranch(b, p).compact();
+        case Collision<K, V> c -> filterCollision(c, p);
+      };
+      if (kept != child && children == branch.children) {
+        children = children.clone();
+      }
+      if (kept == null) {
+        bitmap ^= bit;
+      } else {
+        if (children != branch.children) {
+          children[count] = kept;
+        }
+        count++;
+        size += kept.size();
+      }
+    }
+    if (children == branch.children) {
+      return branch;
+    }
+    if (count != children.length) {
+      children = Arrays.copyOf(children, count);
+    }
+    return new Branch<>(bitmap, children, size);
+  }
+
+  private static <K, V> Node<K, V> filterCollision(
+      Collision<K, V> c, BiPredicate<? super K, ? super V> p) {
+    var kept = c.entries.clone();
+    int count = 0;
+    for (var e : c.entries) {
+      if (p.test(e.key, e.value)) {
+        kept[count++] = e;
+      }
+    }
+    if (count == c.size()) {
+      return c;
+    }
+    return switch (count) {
+      case 0 -> null;
+      case 1 -> kept[0];
+      default -> new Collision<>(Arrays.copyOf(kept, count));
     };
   }
 
-  /// O(n) - maps the function `f` over the values stored in this map.
-  public <U> VHashMap<K, U> map(Function<V, U> f) {
-    var mapped = mapAux(f, this.root);
-    return new VHashMap<>(mapped, this.size);
-  }
-
-  /// O(n) - returns a hashmap containing only key-value pairs that satisfy the predicate `p`.
-  public VHashMap<K, V> filterFor(BiPredicate<K, V> p) {
-    var res = VHashMap.<K, V>empty();
-    for (var kv : this) {
-      res =
-          switch (kv) {
-            case Pair(var k, var v) when p.test(k, v) -> res.insert(k, v);
-            default -> res;
-          };
-    }
-    return res;
-  }
-
-  /// O(n) - returns the set of keys present in this map.
+  /// O(n) - returns the keys as an immutable set.
   public VHashSet<K> keySet() {
-    var result = VHashSet.<K>empty();
-    for (var kv : this) {
-      result = result.insert(kv.first());
+    return VHashSet.fromMap(mapValues(_ -> Unit.Instance));
+  }
+
+  /// O(n) - returns values in iteration order, including duplicates.
+  public VList<V> values() {
+    return collect(root.children, VList.empty(), (_, v) -> v);
+  }
+
+  /// O(n) - returns bindings in iteration order.
+  public VList<Pair<K, V>> toList() {
+    return collect(root.children, VList.empty(), Pair::of);
+  }
+
+  VList<K> keyList() {
+    return collect(root.children, VList.empty(), (k, _) -> k);
+  }
+
+  // Prepend in reverse trie order so we need only the final list nodes.
+  private static <K, V, T> VList<T> collect(
+      Node<K, V>[] nodes, VList<T> result, BiFunction<K, V, T> project) {
+    for (int i = nodes.length - 1; i >= 0; i--) {
+      result = switch (nodes[i]) {
+        case Entry<K, V> e -> result.prepend(project.apply(e.key, e.value));
+        case Branch<K, V> b -> collect(b.children, result, project);
+        case Collision<K, V> c -> collect(c.entries, result, project);
+      };
     }
     return result;
   }
 
-  /// O(n) - returns the entries of this map as a list.
-  public VList<Pair<K, V>> toList() {
-    return foldLeftAux((acc, k, v) -> VList.cons(Pair.of(k, v), acc), VList.empty(), this.root);
-  }
-
+  /// O(1) - returns an iterator over the bindings in trie order.
   @Override
   public Iterator<Pair<K, V>> iterator() {
-    return new LazyIter<>(root);
+    return new TrieIterator<>(Pair::of);
   }
 
-  public record Stats(int numNodes, int numNull, int numCollisions, int maxDepth) {}
-
-  private static <A, B> Stats collectStats(Node<A, B> n, Stats stats, int depth) {
-    return switch (n) {
-      case Node.Collision(var keys, _) ->
-          new Stats(
-              stats.numNodes + 1,
-              stats.numNull,
-              stats.numCollisions + keys.length - 1,
-              Math.max(stats.maxDepth, depth));
-      case Node.Entries(var entries) -> {
-        var ustats =
-            new Stats(
-                stats.numNodes + 1,
-                stats.numNull,
-                stats.numCollisions,
-                Math.max(stats.maxDepth, depth));
-        for (var entry : entries) {
-          ustats =
-              switch (entry) {
-                case MapEntry.Null<?, ?, ?> _ ->
-                    new Stats(
-                        ustats.numNodes, ustats.numNull + 1, ustats.numCollisions, ustats.maxDepth);
-                case MapEntry.Ref(var node) -> collectStats(node, ustats, depth + 1);
-                case MapEntry.Entry(_, _) -> ustats;
-              };
-        }
-        yield ustats;
-      }
-    };
+  Iterator<K> keyIterator() {
+    return new TrieIterator<>((k, _) -> k);
   }
 
-  /// O(n) - returns statistics including trie depth, number of collisions, etc.
-  public Stats stats() {
-    return collectStats(this.root, new Stats(0, 0, 0, 0), 1);
-  }
-
-  public String mkString(String delimiter) {
-    return Utils.mkString(this, delimiter);
-  }
-
-  public String mkString(String left, String delimiter, String right) {
-    return Utils.mkString(this, left, delimiter, right);
-  }
-
-  @Override
-  public String toString() {
-    return Utils.mkString(this, "VHashMap(", ", ", ")");
-  }
-
-  @Override
-  public boolean equals(Object o) {
-    if (this == o) {
-      return true;
-    }
-    if (!(o instanceof VHashMap<?, ?> other)) {
-      return false;
-    }
-    if (this.size != other.size) {
-      return false;
-    }
+  // One array and cursor for each level, plus one for a full hash collision.
+  // Project directly to keys for set iteration to avoid allocating temporary pairs.
+  private final class TrieIterator<T> implements Iterator<T> {
+    private static final int LEVELS = (Integer.SIZE + BITS - 1) / BITS + 1;
     @SuppressWarnings("unchecked")
-    VHashMap<K, V> otherAsMap = (VHashMap<K, V>) other;
-    for (var kv : this) {
-      var key = kv.first();
-      var value = kv.second();
+    private final Node<K, V>[][] path = (Node<K, V>[][]) new Node<?, ?>[LEVELS][];
+    private final int[] positions = new int[LEVELS];
+    private final BiFunction<K, V, T> project;
+    private int depth;
+    private Entry<K, V> next;
 
-      var found = otherAsMap.lookup(key);
-      if (found.isEmpty() || !Objects.equals(value, found.get())) {
-        // either the key is missing, or the value doesn’t match
-        return false;
-      }
-    }
-    return true;
-  }
-
-  @Override
-  public int hashCode() {
-    var h = 0;
-    for (var e : this) {
-      h += Objects.hashCode(e.first()) ^ Objects.hashCode(e.second());
-    }
-    return h;
-  }
-
-  private static final class LazyIter<K, V> implements Iterator<Pair<K, V>> {
-
-    private static final class Frame<K, V> {
-
-      final Node<K, V> node;
-      int pos = 0;
-
-      Frame(Node<K, V> n) {
-        node = n;
-      }
-    }
-
-    private final Deque<Frame<K, V>> stack = new ArrayDeque<>();
-    private Pair<K, V> next;
-
-    LazyIter(Node<K, V> root) {
-      stack.push(new Frame<>(root));
+    TrieIterator(BiFunction<K, V, T> project) {
+      this.project = project;
+      path[0] = root.children;
       advance();
+    }
+
+    private void advance() {
+      while (depth >= 0) {
+        if (positions[depth] == path[depth].length) {
+          depth--;
+          continue;
+        }
+        switch (path[depth][positions[depth]++]) {
+          case Entry<K, V> e -> {
+            next = e;
+            return;
+          }
+          case Branch<K, V> b -> path[++depth] = b.children;
+          case Collision<K, V> c -> path[++depth] = c.entries;
+        }
+        positions[depth] = 0;
+      }
+      next = null;
     }
 
     @Override
@@ -642,54 +643,85 @@ public final class VHashMap<K, V> implements Iterable<Pair<K, V>> {
     }
 
     @Override
-    public Pair<K, V> next() {
-      if (!hasNext()) {
+    public T next() {
+      if (next == null) {
         throw new NoSuchElementException();
       }
-      var result = next;
+      var item = project.apply(next.key, next.value);
       advance();
-      return result;
+      return item;
     }
+  }
 
-    private void advance() {
-      next = null;
+  /// Branches and collision buckets, unused slots, extra colliding keys and maximum depth.
+  public record Stats(int numNodes, int numNull, int numCollisions, int maxDepth) {}
 
-      while (!stack.isEmpty()) {
-        var frame = stack.peek(); // look at, but don't pop yet
+  /// O(n) - counts branches, unused slots and collisions and finds the maximum depth.
+  public Stats stats() {
+    class Counter {
+      int nodes, unused, collisions, maxDepth;
 
-        switch (frame.node) {
-          case Node.Collision(var keys, var vals) -> {
-            if (frame.pos < keys.length) {
-              next = Pair.of(keys[frame.pos], vals[frame.pos]);
-              frame.pos++;
-              return;
-            }
-            stack.pop(); // collision exhausted
-          }
-          case Node.Entries(var es) -> {
-            // finished scanning Entries? -> pop & loop again
-            if (frame.pos >= es.length) {
-              stack.pop();
-              break;
-            }
-
-            var entry = es[frame.pos++];
-            switch (entry) {
-              case MapEntry.Null<?, ?, ?> _ -> {
-                // noop
-              }
-              case MapEntry.Entry(var k, var v) -> {
-                next = Pair.of(k, v);
-                return;
-              }
-              case MapEntry.Ref(var node) -> {
-                // Descend: push child frame, BUT keep parent on stack
-                stack.push(new Frame<>(node));
-              }
-            }
+      void visit(Branch<K, V> branch, int depth) {
+        nodes++;
+        unused += WIDTH - branch.children.length;
+        maxDepth = Math.max(maxDepth, depth);
+        for (var child : branch.children) {
+          if (child instanceof Branch<K, V> b) {
+            visit(b, depth + 1);
+          } else if (child instanceof Collision<K, V> c) {
+            nodes++;
+            collisions += c.size() - 1;
+            maxDepth = Math.max(maxDepth, depth + 1);
           }
         }
       }
     }
+    var counter = new Counter();
+    counter.visit(root, 1);
+    return new Stats(counter.nodes, counter.unused, counter.collisions, counter.maxDepth);
+  }
+
+  /// O(n + output size) - joins the bindings with `delimiter`.
+  public String mkString(String delimiter) {
+    return Utils.mkString(this, delimiter);
+  }
+
+  /// O(n + output size) - joins the bindings with `delimiter` between `left` and `right`.
+  public String mkString(String left, String delimiter, String right) {
+    return Utils.mkString(this, left, delimiter, right);
+  }
+
+  /// O(n + output size) - lists the bindings in iteration order.
+  @Override
+  public String toString() {
+    return mkString("VHashMap(", ", ", ")");
+  }
+
+  /// O(n) expected - checks that both maps have the same bindings.
+  @Override
+  public boolean equals(Object o) {
+    if (this == o) {
+      return true;
+    }
+    if (!(o instanceof VHashMap<?, ?> other) || size() != other.size()) {
+      return false;
+    }
+    for (var pair : this) {
+      var found = other.findEntry(pair.first());
+      if (found == null || !pair.second().equals(found.value)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// O(n) - sums the hash codes of the bindings.
+  @Override
+  public int hashCode() {
+    int h = 0;
+    for (var e : this) {
+      h += e.first().hashCode() ^ e.second().hashCode();
+    }
+    return h;
   }
 }

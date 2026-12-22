@@ -139,10 +139,12 @@ public final class ValidationTests {
 
   @Test
   void traverse03() {
-    var result =
-        Validation.traverse(
-            VList.of(1, 2, 3),
-            x -> x % 2 == 1 ? Validation.success(x) : Validation.fail(VList.of(2)));
+    var result = Validation.traverse(VList.of(1, 2, 3), x -> {
+      if (x % 2 == 1) {
+        return Validation.success(x);
+      }
+      return Validation.fail(x);
+    });
     Assertions.assertEquals(Validation.fail(VList.of(2)), result);
   }
 

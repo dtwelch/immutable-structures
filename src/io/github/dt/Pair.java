@@ -1,9 +1,15 @@
 package io.github.dt;
 
+import java.util.Objects;
 import java.util.function.Function;
 
-/// An immutable pair of values.
+/// An immutable pair of non-null values.
 public record Pair<T, U>(T first, U second) {
+  public Pair {
+    Objects.requireNonNull(first);
+    Objects.requireNonNull(second);
+  }
+
   public static <A, B> Pair<A, B> of(A a, B b) {
     return new Pair<>(a, b);
   }
@@ -20,6 +26,6 @@ public record Pair<T, U>(T first, U second) {
 
   @Override
   public String toString() {
-    return String.format("(%s, %s)", first, second);
+    return "(" + first + ", " + second + ")";
   }
 }
